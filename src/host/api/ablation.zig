@@ -26,6 +26,10 @@ pub const Profile = struct {
     /// Lowercase hex sha256 of the exact `config.json` bytes of the pack the profile was computed on (the field name LoRA
     /// overlays use for the same binding).
     config_sha256: [64]u8 = @splat('0'),
+    /// The strength a request or a setting that names none runs: the one the profile was measured at.
+    strength: f32 = 1,
+    /// The strongest strength the profile's author found safe on its model; a request above it is refused by name.
+    max_strength: f32 = field_mod.max_strength,
     /// Content hash of the manifest and tensor bytes.
     hash: u64 = 0,
     /// Why the profile was refused at load; null = usable.
@@ -197,6 +201,16 @@ pub fn parseProfile(a: std.mem.Allocator, name: []const u8, manifest: []const u8
         return .{ .name = name, .refused = "base_config_sha256 is missing or not 64 hex digits" };
     const bytes = tensor orelse return .{ .name = name, .refused = "direction.safetensors is missing" };
     var p: Profile = .{ .name = name };
+    if (root.get("strength")) |v| {
+        p.strength = manifestNumber(v) orelse return .{ .name = name, .refused = "manifest strength is not a number" };
+        if (!(p.strength >= 0 and p.strength <= field_mod.max_strength))
+            return .{ .name = name, .refused = "manifest strength is outside [0, 30]" };
+    }
+    if (root.get("max_strength")) |v| {
+        p.max_strength = manifestNumber(v) orelse return .{ .name = name, .refused = "manifest max_strength is not a number" };
+        if (!(p.max_strength >= p.strength and p.max_strength <= field_mod.max_strength))
+            return .{ .name = name, .refused = "manifest max_strength is outside [strength, 30]" };
+    }
     for (&p.config_sha256, sha.string) |*o, c| o.* = std.ascii.toLower(c);
     p.direction = readDirection(a, bytes, @intCast(hidden.integer)) catch |e| return .{ .name = name, .refused = switch (e) {
         error.ZeroDirection => "the direction is zero",
@@ -210,6 +224,14 @@ pub fn parseProfile(a: std.mem.Allocator, name: []const u8, manifest: []const u8
     h.update(bytes);
     p.hash = h.final();
     return p;
+}
+
+fn manifestNumber(v: std.json.Value) ?f32 {
+    return switch (v) {
+        .float => |f| @floatCast(f),
+        .integer => |i| @floatFromInt(i),
+        else => null,
+    };
 }
 
 fn isHex(s: []const u8) bool {
@@ -344,7 +366,9 @@ fn select(s: *const Set, f: field_mod.Field, served: Served, msg_buf: []u8) Outc
     const sha = served.config_sha256 orelse return bad("ablation: the model's config.json could not be read to check the profile");
     if (!std.mem.eql(u8, &sha, &p.config_sha256)) return bad(std.fmt.bufPrint(msg_buf, "ablation profile '{s}' is for another model (config.json digest differs)", .{p.name}) catch "ablation profile is for another model");
     // A request's Field carries no prefix, so it lands on the default; a setting's does.
-    return .{ .selected = .{ .profile = p, .strength = f.strength, .prefix = f.prefix orelse default_prefix } };
+    const strength = f.strength orelse p.strength;
+    if (strength > p.max_strength) return bad(std.fmt.bufPrint(msg_buf, "ablation strength {d:.3} is above the ceiling of profile '{s}' ({d:.3})", .{ strength, p.name, p.max_strength }) catch "ablation strength is above the profile's ceiling");
+    return .{ .selected = .{ .profile = p, .strength = strength, .prefix = f.prefix orelse default_prefix } };
 }
 
 fn clip(s: []const u8) []const u8 {
@@ -472,7 +496,7 @@ pub fn propsJson(a: std.mem.Allocator, io: std.Io, lm: *LoadedModel) ![]u8 {
 }
 
 fn propsFragment(a: std.mem.Allocator, entry: *const AblationSetting, outcome: SettingOutcome) ![]u8 {
-    const Setting = struct { profile: []const u8, strength: f32, prefix_cache: []const u8 };
+    const Setting = struct { profile: []const u8, strength: ?f32, prefix_cache: []const u8 };
     const view: struct { setting: ?Setting, @"error": ?[]const u8 } = .{
         .setting = switch (entry.*) {
             .set => |*v| .{ .profile = v.field().profile, .strength = v.strength, .prefix_cache = @tagName(v.prefix orelse default_prefix) },
@@ -488,34 +512,37 @@ fn propsFragment(a: std.mem.Allocator, entry: *const AblationSetting, outcome: S
     return std.fmt.allocPrint(a, ",\"ablation\":{s}", .{body});
 }
 
-/// The profiles that fit `lm`: loaded unrefused and made from its pack's exact `config.json`; a loaded model also
-/// needs the cap and the hidden size (a cold one is checked when a request selects one). Names borrow from the
-/// server's profile set.
-pub fn profilesFor(io: std.Io, lm: *LoadedModel, out: [][]const u8) [][]const u8 {
-    const s = if (http_server.g_ablation) |*g| g else return out[0..0];
-    if (lm.config) |c| if (!(if (c.plugin) |pb| pb.parsed.caps.ablation else false)) return out[0..0];
-    const sha = modelDigest(io, lm) orelse return out[0..0];
-    return fitting(s, sha, if (lm.config) |c| c.hidden_size else null, out);
-}
-
-fn fitting(s: *const Set, sha: [64]u8, hidden: ?u32, out: [][]const u8) [][]const u8 {
+/// The profiles that fit a pack: loaded unrefused, made from its exact `config.json`, and of its hidden size when
+/// known (a cold model is checked when a request selects one). Borrowed from the server's profile set.
+fn fitting(s: *const Set, sha: [64]u8, hidden: ?u32, out: []*const Profile) []*const Profile {
     var n: usize = 0;
     for (s.profiles) |*p| {
         if (n == out.len) break;
         if (p.refused != null or !std.mem.eql(u8, &p.config_sha256, &sha)) continue;
         if (hidden) |h| if (p.direction.len != h) continue;
-        out[n] = p.name;
+        out[n] = p;
         n += 1;
     }
     return out[0..n];
 }
 
-/// The `/v1/models` row fragment (`,"ablation_profiles":[...]`), empty when no profile fits.
+/// The `/v1/models` row fragment (`,"ablation_profiles":[{"name","strength","max_strength"}]`), empty when no profile
+/// fits: a client seeds its strength from the profile and bounds it without knowing the architecture.
 pub fn rowJson(a: std.mem.Allocator, io: std.Io, lm: *LoadedModel) ![]u8 {
-    var names: [64][]const u8 = undefined;
-    const fit = profilesFor(io, lm, &names);
+    const s = if (http_server.g_ablation) |*g| g else return a.dupe(u8, "");
+    if (lm.config) |c| if (!(if (c.plugin) |pb| pb.parsed.caps.ablation else false)) return a.dupe(u8, "");
+    const sha = modelDigest(io, lm) orelse return a.dupe(u8, "");
+    var found: [64]*const Profile = undefined;
+    return rowsJson(a, fitting(s, sha, if (lm.config) |c| c.hidden_size else null, &found));
+}
+
+fn rowsJson(a: std.mem.Allocator, fit: []const *const Profile) ![]u8 {
     if (fit.len == 0) return a.dupe(u8, "");
-    const list = try std.json.Stringify.valueAlloc(a, fit, .{});
+    const Row = struct { name: []const u8, strength: f32, max_strength: f32 };
+    const rows = try a.alloc(Row, fit.len);
+    defer a.free(rows);
+    for (fit, rows) |p, *row| row.* = .{ .name = p.name, .strength = p.strength, .max_strength = p.max_strength };
+    const list = try std.json.Stringify.valueAlloc(a, rows, .{});
     defer a.free(list);
     return std.fmt.allocPrint(a, ",\"ablation_profiles\":{s}", .{list});
 }
@@ -592,6 +619,11 @@ test "ablation profile: each malformed input is refused by name, never loaded" {
         try testing.expect(std.mem.indexOf(u8, why, c.why) != null);
         try testing.expectEqual(@as(usize, 0), p.direction.len);
     }
+}
+
+/// `good_manifest` with `extra` members (`"strength":2`) added.
+fn measuredManifest(comptime extra: []const u8) []const u8 {
+    return good_manifest[0 .. good_manifest.len - 1] ++ "," ++ extra ++ "}";
 }
 
 fn testSet(a: std.mem.Allocator, key: []const u8) !Set {
@@ -711,6 +743,9 @@ test "ablation model setting: /props carries the setting as written and why it c
     const entry = try settingOf(a, "{\"profile\":\"good\",\"strength\":0.5}");
     const why = try propsFragment(a, &entry, .{ .refused = "the model's ablation setting cannot run: \"x\"" });
     try testing.expectEqualStrings(",\"ablation\":{\"setting\":{\"profile\":\"good\",\"strength\":0.5,\"prefix_cache\":\"" ++ @tagName(default_prefix) ++ "\"},\"error\":\"the model's ablation setting cannot run: \\\"x\\\"\"}", why);
+    // A setting that names no strength reports null: the profile's own, which the model row lists.
+    const own = try propsFragment(a, &try settingOf(a, "{\"profile\":\"good\"}"), .none);
+    try testing.expect(std.mem.indexOf(u8, own, "\"strength\":null") != null);
 }
 
 test "ablation profiles: a row lists the loaded profiles made from its pack's exact config" {
@@ -718,13 +753,62 @@ test "ablation profiles: a row lists the loaded profiles made from its pack's ex
     defer set.deinit();
     var sha: [64]u8 = undefined;
     @memcpy(&sha, sha_a);
-    var out: [4][]const u8 = undefined;
+    var out: [4]*const Profile = undefined;
     const loaded = fitting(&set, sha, 4, &out);
     try testing.expectEqual(@as(usize, 1), loaded.len);
-    try testing.expectEqualStrings("good", loaded[0]);
+    try testing.expectEqualStrings("good", loaded[0].name);
+    const row = try rowsJson(testing.allocator, loaded);
+    defer testing.allocator.free(row);
+    try testing.expectEqualStrings(",\"ablation_profiles\":[{\"name\":\"good\",\"strength\":1,\"max_strength\":30}]", row);
     try testing.expectEqual(@as(usize, 1), fitting(&set, sha, null, &out).len);
     try testing.expectEqual(@as(usize, 0), fitting(&set, sha, 8, &out).len);
     try testing.expectEqual(@as(usize, 0), fitting(&set, @splat('c'), 4, &out).len);
+}
+
+test "ablation profile: a manifest's strength and ceiling are read, and a pair that cannot hold is refused by name" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const t = try safetensors(a, "F32", "[4]", &f32Bytes(.{ 1, 0, 0, 0 }));
+    const plain = try parseProfile(a, "plain", good_manifest, t);
+    try testing.expect(plain.strength == 1 and plain.max_strength == field_mod.max_strength);
+    const measured = try parseProfile(a, "measured", measuredManifest("\"strength\":2,\"max_strength\":3.5"), t);
+    try testing.expect(measured.refused == null and measured.strength == 2 and measured.max_strength == 3.5);
+    const cases = [_]struct { m: []const u8, why: []const u8 }{
+        .{ .m = measuredManifest("\"strength\":\"2\""), .why = "strength is not a number" },
+        .{ .m = measuredManifest("\"strength\":31"), .why = "strength is outside [0, 30]" },
+        .{ .m = measuredManifest("\"max_strength\":true"), .why = "max_strength is not a number" },
+        .{ .m = measuredManifest("\"strength\":2,\"max_strength\":1"), .why = "max_strength is outside [strength, 30]" },
+        .{ .m = measuredManifest("\"max_strength\":31"), .why = "max_strength is outside [strength, 30]" },
+    };
+    for (cases) |c| {
+        const p = try parseProfile(a, "bad", c.m, t);
+        try testing.expect(std.mem.indexOf(u8, p.refused orelse return error.TestExpectedRefusal, c.why) != null);
+    }
+}
+
+test "ablation request: no strength named runs the profile's own, and one above its ceiling is a named 400" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var set = try testSet(testing.allocator, test_key);
+    defer set.deinit();
+    var sha: [64]u8 = undefined;
+    @memcpy(&sha, sha_a);
+    const served: Served = .{ .hidden = 4, .serves = true, .config_sha256 = sha };
+    var buf: [192]u8 = undefined;
+    const ps = try a.alloc(Profile, 1);
+    ps[0] = try parseProfile(a, "measured", measuredManifest("\"strength\":2,\"max_strength\":3"), try safetensors(a, "F32", "[4]", &f32Bytes(.{ 1, 0, 0, 0 })));
+    set.profiles = ps;
+    const own = resolve(&set, try json(a, "{\"profile\":\"measured\"}"), test_key, served, &buf);
+    try testing.expect(own == .selected and own.selected.strength == 2);
+    const named = resolve(&set, try json(a, "{\"profile\":\"measured\",\"strength\":3}"), test_key, served, &buf);
+    try testing.expect(named == .selected and named.selected.strength == 3);
+    const over = resolve(&set, try json(a, "{\"profile\":\"measured\",\"strength\":3.5}"), test_key, served, &buf);
+    try testing.expect(over == .refused and over.refused.code == 400);
+    try testing.expect(std.mem.indexOf(u8, over.refused.msg, "above the ceiling of profile 'measured' (3.000)") != null);
+    const setting = settingFor(&try settingOf(a, "{\"profile\":\"measured\"}"), &set, served, &buf);
+    try testing.expect(setting == .selected and setting.selected.strength == 2);
 }
 
 test "ablation request: the key folds the strength in, never 0" {

@@ -21,9 +21,9 @@ pub const Prefix = enum { isolated, shared };
 /// component along the direction; the ceiling keeps a typo from clearing the whole stream.
 pub const max_strength: f32 = 30;
 
-/// An `ablation` object as a request body or a model setting spells it. `profile` borrows from the JSON; `prefix` is
-/// a model setting's choice, never a request's.
-pub const Field = struct { profile: []const u8, strength: f32 = 1, prefix: ?Prefix = null };
+/// An `ablation` object as a request body or a model setting spells it. `profile` borrows from the JSON; a null
+/// `strength` is the profile's own (its manifest's `strength`); `prefix` is a model setting's choice, never a request's.
+pub const Field = struct { profile: []const u8, strength: ?f32 = null, prefix: ?Prefix = null };
 
 pub const Parsed = union(enum) { ok: Field, bad: []const u8 };
 
@@ -48,12 +48,12 @@ pub fn parseField(v: std.json.Value, msg_buf: []u8, keys: Keys) Parsed {
     }
     const name_v = v.object.get("profile") orelse return .{ .bad = "ablation.profile is required" };
     if (name_v != .string) return .{ .bad = "ablation.profile must be a string" };
-    const strength: f32 = if (v.object.get("strength")) |sv| switch (sv) {
+    const strength: ?f32 = if (v.object.get("strength")) |sv| switch (sv) {
         .float => |f| @floatCast(f),
-        .integer => |i| if (i >= 0 and i <= max_strength) @floatFromInt(i) else -1,
+        .integer => |i| @floatFromInt(i),
         else => return .{ .bad = "ablation.strength must be a number in [0, 30]" },
-    } else 1.0;
-    if (!(strength >= 0 and strength <= max_strength)) return .{ .bad = "ablation.strength must be a number in [0, 30]" };
+    } else null;
+    if (strength) |st| if (!(st >= 0 and st <= max_strength)) return .{ .bad = "ablation.strength must be a number in [0, 30]" };
     var prefix: ?Prefix = null;
     if (keys.prefix_cache) {
         if (v.object.get("prefix_cache")) |pv| {
@@ -76,18 +76,19 @@ test "ablation field: the three keys, their defaults, and each malformed value n
     const setting: Keys = .{ .prefix_cache = true };
     const full = parseField(try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"profile\":\"p\",\"strength\":0.5,\"prefix_cache\":\"shared\"}", .{}), &buf, setting);
     try std.testing.expectEqualStrings("p", full.ok.profile);
-    try std.testing.expectEqual(@as(f32, 0.5), full.ok.strength);
+    try std.testing.expectEqual(@as(?f32, 0.5), full.ok.strength);
     try std.testing.expectEqual(@as(?Prefix, .shared), full.ok.prefix);
     const bare = parseField(try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"profile\":\"p\"}", .{}), &buf, setting);
-    try std.testing.expect(bare.ok.strength == 1 and bare.ok.prefix == null);
+    try std.testing.expect(bare.ok.strength == null and bare.ok.prefix == null);
     const top = parseField(try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"profile\":\"p\",\"strength\":30}", .{}), &buf, request);
-    try std.testing.expectEqual(max_strength, top.ok.strength);
+    try std.testing.expectEqual(@as(?f32, max_strength), top.ok.strength);
     const cases = [_]struct { text: []const u8, keys: Keys, says: []const u8 }{
         .{ .text = "7", .keys = request, .says = "must be an object" },
         .{ .text = "{\"profile\":\"p\",\"strenght\":1}", .keys = setting, .says = "unknown field 'ablation.strenght'" },
         .{ .text = "{\"strength\":1}", .keys = setting, .says = "profile is required" },
         .{ .text = "{\"profile\":1}", .keys = request, .says = "must be a string" },
         .{ .text = "{\"profile\":\"p\",\"strength\":31}", .keys = setting, .says = "[0, 30]" },
+        .{ .text = "{\"profile\":\"p\",\"strength\":-1}", .keys = request, .says = "[0, 30]" },
         .{ .text = "{\"profile\":\"p\",\"strength\":30.5}", .keys = request, .says = "[0, 30]" },
         .{ .text = "{\"profile\":\"p\",\"prefix_cache\":\"shared\"}", .keys = request, .says = "unknown field 'ablation.prefix_cache'" },
         .{ .text = "{\"profile\":\"p\",\"prefix_cache\":\"warm\"}", .keys = setting, .says = "prefix_cache must be" },

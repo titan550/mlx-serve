@@ -21,7 +21,7 @@ Supports `messages`, `max_tokens`, `temperature`, `top_p`, `top_k`, `stream`, `s
 ### Directional ablation
 
 With `--ablation-profiles <dir>` and `--ablation-key-file <path>`, `/v1/chat/completions` and `/v1/completions` take
-`"ablation": {"profile": "<name>", "strength": 0.0-30.0}` (strength defaults to 1) with the key in the
+`"ablation": {"profile": "<name>", "strength": 0.0-30.0}` (strength defaults to the profile's own) with the key in the
 `X-Ablation-Key` header. For that request only, the model removes the profile's direction from everything it writes to
 its residual stream (Arditi et al. 2024, "Refusal in Language Models Is Mediated by a Single Direction"), and the
 response carries `X-Ablation: profile=<name>; strength=<s>; hash=<hex>`, the only confirmation that it ran ablated.
@@ -49,9 +49,11 @@ why. `/props?model=<id>` reports `"ablation": {"setting", "error"}`, and each `/
 from its pack in `ablation_profiles`.
 
 A profile is a directory: `manifest.json` (`"format": "mlx-serve-ablation"`, `"version": 1`, `hidden_size`,
-`base_config_sha256`: sha256 of the base pack's exact `config.json` bytes) and `direction.safetensors` (one tensor
-`direction`, `[hidden]`, F32/F16/BF16, normalized at load). Make the key with
-`openssl rand -hex 32 > key && chmod 600 key` and serve only over TLS or loopback: the header is a bearer secret.
+`base_config_sha256`: sha256 of the base pack's exact `config.json` bytes, and optionally `strength`: the strength
+the profile was measured at, run when a request or a setting names none, and `max_strength`: the strongest strength
+measured safe for that model, a named 400 above it) and `direction.safetensors` (one tensor `direction`, `[hidden]`,
+F32/F16/BF16, normalized at load). Make the key with `openssl rand -hex 32 > key && chmod 600 key` and serve only
+over TLS or loopback: the header is a bearer secret.
 
 ## POST /v1/messages (Anthropic)
 

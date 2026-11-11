@@ -285,7 +285,8 @@ pub const AblationSetting = union(enum) {
     pub const Set = struct {
         name_buf: [128]u8 = undefined,
         name_len: usize = 0,
-        strength: f32 = 1,
+        /// Null is the profile's own strength.
+        strength: ?f32 = null,
         /// Null is `isolated`. Only a setting may choose `shared` (`ablation.Prefix`): the operator owns the file.
         prefix: ?ablation_field.Prefix = null,
 
@@ -589,7 +590,7 @@ test "model_settings: a model's ablation setting is read per request, its name c
     });
     const a = c.ablationSetting(io, "/m/a/", "");
     try std.testing.expectEqualStrings("pc1", a.set.field().profile);
-    try std.testing.expectEqual(@as(f32, 0.5), a.set.strength);
+    try std.testing.expectEqual(@as(?f32, 0.5), a.set.strength);
     try std.testing.expectEqual(@as(?ablation_field.Prefix, .shared), a.set.prefix);
     // A model registered through a symlink: the app keys the entry by its real path.
     try std.testing.expectEqualStrings("pc1", c.ablationSetting(io, "/m/link", "/m/a").set.field().profile);
