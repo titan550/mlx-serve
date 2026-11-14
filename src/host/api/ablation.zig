@@ -463,6 +463,63 @@ pub fn forModelSetting(conn: *Conn, lm: *LoadedModel) ?Refusal {
     return null;
 }
 
+/// The `/props` fragment for `lm` (`,"ablation":{...}`): its setting as written, and why it cannot run, if it cannot.
+pub fn propsJson(a: std.mem.Allocator, io: std.Io, lm: *LoadedModel) ![]u8 {
+    const entry = request_model.g_model_aliases.ablationSetting(io, lm.path, lm.real_path);
+    var msg: [192]u8 = undefined;
+    const outcome = if (entry == .none) SettingOutcome.none else settingFor(&entry, if (http_server.g_ablation) |*g| g else null, servedFor(io, lm), &msg);
+    return propsFragment(a, &entry, outcome);
+}
+
+fn propsFragment(a: std.mem.Allocator, entry: *const AblationSetting, outcome: SettingOutcome) ![]u8 {
+    const Setting = struct { profile: []const u8, strength: f32, prefix_cache: []const u8 };
+    const view: struct { setting: ?Setting, @"error": ?[]const u8 } = .{
+        .setting = switch (entry.*) {
+            .set => |*v| .{ .profile = v.field().profile, .strength = v.strength, .prefix_cache = @tagName(v.prefix orelse default_prefix) },
+            else => null,
+        },
+        .@"error" = switch (outcome) {
+            .refused => |why| why,
+            else => null,
+        },
+    };
+    const body = try std.json.Stringify.valueAlloc(a, view, .{});
+    defer a.free(body);
+    return std.fmt.allocPrint(a, ",\"ablation\":{s}", .{body});
+}
+
+/// The profiles that fit `lm`: loaded unrefused and made from its pack's exact `config.json`; a loaded model also
+/// needs the cap and the hidden size (a cold one is checked when a request selects one). Names borrow from the
+/// server's profile set.
+pub fn profilesFor(io: std.Io, lm: *LoadedModel, out: [][]const u8) [][]const u8 {
+    const s = if (http_server.g_ablation) |*g| g else return out[0..0];
+    if (lm.config) |c| if (!(if (c.plugin) |pb| pb.parsed.caps.ablation else false)) return out[0..0];
+    const sha = modelDigest(io, lm) orelse return out[0..0];
+    return fitting(s, sha, if (lm.config) |c| c.hidden_size else null, out);
+}
+
+fn fitting(s: *const Set, sha: [64]u8, hidden: ?u32, out: [][]const u8) [][]const u8 {
+    var n: usize = 0;
+    for (s.profiles) |*p| {
+        if (n == out.len) break;
+        if (p.refused != null or !std.mem.eql(u8, &p.config_sha256, &sha)) continue;
+        if (hidden) |h| if (p.direction.len != h) continue;
+        out[n] = p.name;
+        n += 1;
+    }
+    return out[0..n];
+}
+
+/// The `/v1/models` row fragment (`,"ablation_profiles":[...]`), empty when no profile fits.
+pub fn rowJson(a: std.mem.Allocator, io: std.Io, lm: *LoadedModel) ![]u8 {
+    var names: [64][]const u8 = undefined;
+    const fit = profilesFor(io, lm, &names);
+    if (fit.len == 0) return a.dupe(u8, "");
+    const list = try std.json.Stringify.valueAlloc(a, fit, .{});
+    defer a.free(list);
+    return std.fmt.allocPrint(a, ",\"ablation_profiles\":{s}", .{list});
+}
+
 /// Whether a raw JSON body carries the field (the Ollama routes, which translate the body and would drop it).
 pub fn bodyNamesAblation(a: std.mem.Allocator, body: []const u8) bool {
     const parsed = std.json.parseFromSlice(std.json.Value, a, body, .{}) catch return false;
@@ -643,6 +700,31 @@ test "ablation refusal: a bad field is the client's error, a bad key an authenti
     try testing.expectEqualStrings("invalid_request_error", bad("x").refused.errorType());
     try testing.expectEqualStrings("authentication_error", unauthorized("x").refused.errorType());
     try testing.expectEqualStrings("internal_error", unavailable("x").errorType());
+}
+
+test "ablation model setting: /props carries the setting as written and why it cannot run" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const none: AblationSetting = .none;
+    try testing.expectEqualStrings(",\"ablation\":{\"setting\":null,\"error\":null}", try propsFragment(a, &none, .none));
+    const entry = try settingOf(a, "{\"profile\":\"good\",\"strength\":0.5}");
+    const why = try propsFragment(a, &entry, .{ .refused = "the model's ablation setting cannot run: \"x\"" });
+    try testing.expectEqualStrings(",\"ablation\":{\"setting\":{\"profile\":\"good\",\"strength\":0.5,\"prefix_cache\":\"" ++ @tagName(default_prefix) ++ "\"},\"error\":\"the model's ablation setting cannot run: \\\"x\\\"\"}", why);
+}
+
+test "ablation profiles: a row lists the loaded profiles made from its pack's exact config" {
+    var set = try testSet(testing.allocator, test_key);
+    defer set.deinit();
+    var sha: [64]u8 = undefined;
+    @memcpy(&sha, sha_a);
+    var out: [4][]const u8 = undefined;
+    const loaded = fitting(&set, sha, 4, &out);
+    try testing.expectEqual(@as(usize, 1), loaded.len);
+    try testing.expectEqualStrings("good", loaded[0]);
+    try testing.expectEqual(@as(usize, 1), fitting(&set, sha, null, &out).len);
+    try testing.expectEqual(@as(usize, 0), fitting(&set, sha, 8, &out).len);
+    try testing.expectEqual(@as(usize, 0), fitting(&set, @splat('c'), 4, &out).len);
 }
 
 test "ablation request: the key folds the strength in, never 0" {
