@@ -1235,6 +1235,17 @@ pub const ModelRegistry = struct {
         // Live bytes a victim gives back: its weights and its hot prefix cache.
         var freed_live: u64 = 0;
         var freed_slots: u32 = 0;
+        // An eviction already in flight is no longer a candidate, but its bytes and slot
+        // are already committed to be freed; counting them again refuses a load that fits.
+        var it = self.entries.valueIterator();
+        while (it.next()) |entry_ptr| {
+            const e = entry_ptr.*;
+            if (e.state == .evicting and !std.mem.eql(u8, e.id, exclude_id)) {
+                freed += e.bytes_resident;
+                freed_live += liveBytesFreed(e);
+                freed_slots += @intFromBool(takesSlot(e));
+            }
+        }
         const loading_slot: u32 = if (self.entries.get(exclude_id)) |e| @intFromBool(takesSlot(e)) else 1;
         while (true) {
             // Resident-after-plan = current minus what these victims free, plus
@@ -2283,6 +2294,24 @@ test "RAM: nothing unloads when even every idle model cannot fit the load, and b
     try testing.expectEqual(@as(usize, 1), reg.planRamEvictionsLocked(c.id, &buf, 20, 25));
     try testing.expectEqualStrings("b", buf[0].id);
     try testing.expectEqual(LoadState.ready, a.state);
+}
+
+test "planEvictions: an eviction already in flight frees its bytes and slot for the next load" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var reg = try ModelRegistry.init(testing.allocator, io, null, 10, 100, null);
+    defer reg.deinit();
+    _ = try makeReadyStub(reg, "a", 80);
+    const b = try beginLoad(reg, "b", 40); // 80 + 40 > 100 → evicts a
+    var buf: [16]*LoadedModel = undefined;
+    reg.mutex.lockUncancelable(io);
+    try testing.expectEqual(@as(?usize, 1), reg.planEvictionsLocked(b.id, &buf, 0));
+    try testing.expectEqual(LoadState.evicting, reg.entries.get("a").?.state);
+    reg.mutex.unlock(io);
+    // a's eviction is already in flight; b + c = 80 fits, so c needs no new victim.
+    const c = try beginLoad(reg, "c", 40);
+    reg.mutex.lockUncancelable(io);
+    try testing.expectEqual(@as(?usize, 0), reg.planEvictionsLocked(c.id, &buf, 0));
+    reg.mutex.unlock(io);
 }
 
 test "reservation: concurrent in-flight load is visible in the budget gate" {
