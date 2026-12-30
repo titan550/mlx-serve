@@ -4,13 +4,7 @@ const V = std.json.Value;
 const a = std.testing.allocator;
 var max_reference_error: f64 = 0;
 
-pub fn readFile(io: std.Io, path: []const u8) ![]u8 {
-    const f = try std.Io.Dir.cwd().openFile(io, path, .{});
-    defer f.close(io);
-    var buffer: [4096]u8 = undefined;
-    var reader = f.reader(io, &buffer);
-    return reader.interface.allocRemaining(a, .limited(4 * 1024 * 1024));
-}
+pub const readFile = @import("../../sdk/testing/fixture.zig").readFile;
 
 fn request(io: std.Io, base: []const u8, path: []const u8, body: ?[]const u8, status: u16) !std.json.Parsed(V) {
     const url = try std.fmt.allocPrint(a, "{s}{s}", .{ base, path });

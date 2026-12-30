@@ -1,4 +1,4 @@
-//! The decision plugins' shared request handling (D1 and Clef on `/v1/decisions`): the host's limits, the
+//! The decision plugins' shared request handling (typed decisions on `/v1/decisions`): the host's limits, the
 //! body parsed and bounded as the endpoint has always done it, every refusal named.
 
 const std = @import("std");
@@ -43,7 +43,7 @@ pub const Body = struct {
     }
 };
 
-/// `pre` checks a backend's own field before the shared ones (Clef's `truncate`), as the endpoint always has.
+/// `pre` checks a backend's own field before the shared ones (for example `truncate`), as the endpoint always has.
 pub fn parse(a: std.mem.Allocator, body: []const u8, comptime pre: ?fn (std.json.ObjectMap) ?Verdict) union(enum) { ok: Body, bad: Verdict } {
     json.checkJsonDepth(body) catch |err| return .{ .bad = Verdict.named(.unsupported, json.errorMessage(err).?) };
     var parsed = json.parseRequestJson(a, body) catch return .{ .bad = Verdict.refuse(.unsupported, "request body is not valid JSON") };

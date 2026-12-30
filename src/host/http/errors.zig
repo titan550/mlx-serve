@@ -124,6 +124,66 @@ pub fn mapGenerationError(err: anyerror, buf: []u8) GenErrorWire {
             .anthropic_type = "invalid_request_error",
             .message = "the prompt encodes to no tokens",
         },
+        error.AdapterNotSupported => .{
+            .status_line = "400 Bad Request",
+            .code = 400,
+            .openai_type = "invalid_request_error",
+            .anthropic_type = "invalid_request_error",
+            .message = "the adapter cannot be applied to this request: the model or its mode does not serve adapters here",
+        },
+        error.AdapterMixed => .{
+            .status_line = "400 Bad Request",
+            .code = 400,
+            .openai_type = "invalid_request_error",
+            .anthropic_type = "invalid_request_error",
+            .message = "a batched forward cannot mix LoRA adapter ids",
+        },
+        error.AdapterIdentityUnavailable, error.UnknownAdapter, error.LoraShape, error.LoraUnmatched, error.UnknownAdapterModule, error.BadLoraShape, error.EmptyAdapter, error.IncompleteAdapter, error.LokrFusedSource, error.BadQuantizedAdapter => .{
+            .status_line = "400 Bad Request",
+            .code = 400,
+            .openai_type = "invalid_request_error",
+            .anthropic_type = "invalid_request_error",
+            .message = "the LoRA adapter could not be loaded or does not match this model",
+        },
+        error.KvReuseStaleHybrid => .{
+            .status_line = "400 Bad Request",
+            .code = 400,
+            .openai_type = "invalid_request_error",
+            .anthropic_type = "invalid_request_error",
+            .message = "reuse-stale is refused on a hybrid model: its recurrent state compounds across steps",
+            .reason = "KvReuseStaleHybrid",
+        },
+        error.AdapterStale => .{
+            .status_line = "400 Bad Request",
+            .code = 400,
+            .openai_type = "invalid_request_error",
+            .anthropic_type = "invalid_request_error",
+            .message = "the adapter changed on disk; retry the request",
+            .reason = "AdapterStale",
+        },
+        error.AdapterHeadNotSupported => .{
+            .status_line = "400 Bad Request",
+            .code = 400,
+            .openai_type = "invalid_request_error",
+            .anthropic_type = "invalid_request_error",
+            .message = "this model does not serve a decision head",
+            .reason = "AdapterHeadNotSupported",
+        },
+        error.AblationMixedSeq => .{
+            .status_line = "400 Bad Request",
+            .code = 400,
+            .openai_type = "invalid_request_error",
+            .anthropic_type = "invalid_request_error",
+            .message = "directional ablation runs on one sequence at a time",
+            .reason = "AblationMixedSeq",
+        },
+        error.TooManyAdapters => .{
+            .status_line = "503 Service Unavailable",
+            .code = 503,
+            .openai_type = "service_unavailable",
+            .anthropic_type = "api_error",
+            .message = "too many runtime LoRA adapters are registered",
+        },
         // Backstop for a forward that returns fewer rows than the prompt: the request's shape, not a fault.
         error.PromptLogprobsUnavailable => .{
             .status_line = "400 Bad Request",
@@ -440,7 +500,28 @@ pub fn sendErrorResponse(allocator: std.mem.Allocator, stream: *Conn, status: []
 }
 
 pub fn sendErrorResponseWithReason(allocator: std.mem.Allocator, stream: *Conn, status: []const u8, err_type: []const u8, message: []const u8, code: ?u32, reason: ?[]const u8) !void {
+    if (stream.decision_route) return sendDecisionError(allocator, stream, status, message, code, reason);
     const body = try buildErrorResponseBody(allocator, err_type, message, code, reason);
+    defer allocator.free(body);
+    try sendResponse(stream, status, "application/json", body);
+}
+
+/// A System One error body (`{"detail": ...}`): a string, or `{message, reason}` when the fork names a
+/// refusal reason. The TypeSafe OpenAPI accepts either shape for `HTTPBadRequestError.detail`.
+pub fn buildDecisionErrorBody(allocator: std.mem.Allocator, message: []const u8, reason: ?[]const u8) ![]u8 {
+    const escaped_msg = try jsonEscape(allocator, message);
+    defer allocator.free(escaped_msg);
+    if (reason) |r| {
+        const escaped_reason = try jsonEscape(allocator, r);
+        defer allocator.free(escaped_reason);
+        return std.fmt.allocPrint(allocator, "{{\"detail\":{{\"message\":{s},\"reason\":{s}}}}}", .{ escaped_msg, escaped_reason });
+    }
+    return std.fmt.allocPrint(allocator, "{{\"detail\":{s}}}", .{escaped_msg});
+}
+
+pub fn sendDecisionError(allocator: std.mem.Allocator, stream: *Conn, status: []const u8, message: []const u8, code: ?u32, reason: ?[]const u8) !void {
+    _ = code;
+    const body = try buildDecisionErrorBody(allocator, message, reason);
     defer allocator.free(body);
     try sendResponse(stream, status, "application/json", body);
 }
@@ -799,6 +880,17 @@ test "shutdown maps to a 503 anthropic overloaded_error" {
     const body = try buildAnthropicStreamError(t.allocator, w);
     defer t.allocator.free(body);
     try t.expectEqualStrings("{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Server is shutting down\"}}", body);
+}
+
+test "decision error bodies use the System One detail shape" {
+    const t = std.testing;
+    const a = t.allocator;
+    const plain = try buildDecisionErrorBody(a, "Decision schema and state exceed the 16384-token context window", null);
+    defer a.free(plain);
+    try t.expectEqualStrings("{\"detail\":\"Decision schema and state exceed the 16384-token context window\"}", plain);
+    const reasoned = try buildDecisionErrorBody(a, "cache policy is not served on this route", "CachePolicyNotServed");
+    defer a.free(reasoned);
+    try t.expectEqualStrings("{\"detail\":{\"message\":\"cache policy is not served on this route\",\"reason\":\"CachePolicyNotServed\"}}", reasoned);
 }
 
 test "a wrong-model 400 after an unknown-id fallback names the id, not the default's shortcoming" {

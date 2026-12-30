@@ -48,6 +48,21 @@ pub const StreamHeartbeat = struct {
     }
 };
 
+/// The decision head a request resolved on `/v1/decisions`/`/v1/systemone`: a selected adapter
+/// package's or launch adapter's `decision_head` part, else a head bundled in the model's own directory.
+/// `dir` is borrowed for the request's lifetime; the head settings are null on a bundled head (the
+/// defaults apply: `joint_schema` prompt, the head config's format, 2000 us window).
+pub const DecisionHead = struct {
+    dir: []const u8,
+    prompt: ?[]const u8 = null,
+    max_length: ?u32 = null,
+    batch_window_us: ?u32 = null,
+    format: ?[]const u8 = null,
+    origin: Origin = .model,
+
+    pub const Origin = enum { package, launch, model };
+};
+
 /// Connection wrapper bundling a TCP stream with its `Io` and per-connection
 /// reader/writer buffers. Replaces `std.net.Stream` in 0.16 — methods that took
 /// a bare stream now take `*Conn` so the IO interface and buffers travel together.
@@ -84,8 +99,6 @@ pub const Conn = struct {
     ollama_sink: ?*ollama_mod.Sink = null,
     /// Agent named by the current request's User-Agent.
     client: instr.Client = .other,
-    /// The current request's `X-Ablation-Key` header, borrowed from the request buffer; never logged.
-    ablation_key: ?[]const u8 = null,
     /// The current request's directional ablation (`api/ablation.zig`), and the `X-Ablation` line every response
     /// head of the request carries (empty = none).
     ablation: ?AblationRequest = null,
@@ -94,6 +107,16 @@ pub const Conn = struct {
     /// The current request's LoRA adapter (`--lora-module` alias named as the `model`, hashed at launch):
     /// stamped by the router off the raw client string, read by every submit surface. 0 = the base model.
     adapter_id: u64 = 0,
+    /// Whether this request named adapters itself (`adapters`, including `[]` to force the base model).
+    adapter_explicit: bool = false,
+    /// Base-namespace epoch captured when the adapter identity was resolved for this request.
+    adapter_base_epoch: ?u64 = null,
+    /// The decision head this request resolved (`/v1/decisions`, `/v1/systemone`), stamped by the router
+    /// after adapter resolution; null on every other route and when the route resolved no head.
+    decision_head: ?DecisionHead = null,
+    /// This request targets a System One decision route (`/v1/decisions`, `/v1/systemone`): errors use
+    /// the System One `detail` body instead of the OpenAI `error` envelope.
+    decision_route: bool = false,
     /// The current request named the model's `+glp` variant (`request_model.glpBase`), stamped by the router.
     glp: bool = false,
     /// The id the current request named when the registry did not know it and the router fell back to the default,
@@ -107,6 +130,13 @@ pub const Conn = struct {
     /// running prefill's chunk boundaries with a longer uncached tail (`engines/mlx/prefill_interleave.zig`
     /// `PRIORITY_MAX_TAIL`). From another machine the header is ignored, not refused: it changes no output.
     priority: bool = false,
+    /// The request's `X-MLX-KV-Reuse-Stale: 1`, recorded from any peer: reuse cached K/V written under a different
+    /// adapter identity (opt-in, lossy); the route gate refuses the lossy value from non-loopback peers.
+    kv_reuse_stale: bool = false,
+    /// Request-level `cache.namespace` override: true shared, false isolated, null = operator default.
+    cache_namespace: ?bool = null,
+    /// Request-level reuse-stale override (`cache.reuse_stale`, or the header alias): null = model setting default.
+    cache_reuse_stale: ?bool = null,
 
     pub fn init(c: *Conn, stream: std.Io.net.Stream, io: std.Io) void {
         c.stream = stream;
@@ -124,6 +154,7 @@ pub const Conn = struct {
         c.retry_after = false;
         c.session_key = 0;
         c.fallback_from = null;
+        c.decision_route = false;
         c.cache_deadline_ms = null;
         c.cache_deadline_invalid = false;
         c.heartbeat = .{ .last_write_ms = nowMsMonotonic(io) };
@@ -150,8 +181,8 @@ pub const Conn = struct {
     pub fn noteRequestHeadersAt(c: *Conn, headers: []const u8, head_read_ms: i64) void {
         c.client = instr.Client.fromUserAgent(findHeaderValue(headers, "user-agent"));
         c.priority = if (findHeaderValue(headers, "x-mlx-priority")) |v| std.ascii.eqlIgnoreCase(v, "high") and peerIsLoopback(c) else false;
+        c.kv_reuse_stale = if (findHeaderValue(headers, "x-mlx-kv-reuse-stale")) |v| std.ascii.eqlIgnoreCase(v, "1") else false;
         c.clearAblation();
-        c.ablation_key = findHeaderValue(headers, "x-ablation-key");
         c.session_key = if (findHeaderValue(headers, "x-session-key")) |v| sessionTag(v) else 0;
         c.cache_deadline_ms = null;
         c.cache_deadline_invalid = false;
@@ -185,7 +216,6 @@ pub const Conn = struct {
     }
 
     pub fn clearAblation(c: *Conn) void {
-        c.ablation_key = null;
         c.ablation = null;
         c.ablation_header_len = 0;
     }
@@ -582,7 +612,7 @@ test "Conn: X-MLX-Priority: high from this machine marks its own request only" {
     try testing.expect(!conn.priority);
 }
 
-test "Conn: a request's X-Ablation line rides both response heads, and the next request starts without it or the key" {
+test "Conn: a request's X-Ablation line rides both response heads, and the next request starts without it" {
     const io = std.Io.Threaded.global_single_threaded.io();
     for ([_]bool{ false, true }) |sse| {
         var sv: [2]std.posix.fd_t = undefined;
@@ -591,8 +621,7 @@ test "Conn: a request's X-Ablation line rides both response heads, and the next 
         var conn: Conn = undefined;
         Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, io);
         defer _ = std.c.close(sv[0]);
-        conn.noteRequestHeaders("POST /v1/chat/completions HTTP/1.1\r\nX-Ablation-Key: secret-value\r\n\r\n");
-        try testing.expectEqualStrings("secret-value", conn.ablation_key.?);
+        conn.noteRequestHeaders("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n\r\n");
         const line = "X-Ablation: profile=p; strength=1.000; hash=00000000000000aa\r\n";
         @memcpy(conn.ablation_header[0..line.len], line);
         conn.ablation_header_len = line.len;
@@ -603,12 +632,11 @@ test "Conn: a request's X-Ablation line rides both response heads, and the next 
         const got = buf[0..@intCast(n)];
         const head = got[0 .. std.mem.indexOf(u8, got, "\r\n\r\n").? + 4];
         try testing.expect(std.mem.indexOf(u8, head, "\r\n" ++ line) != null);
-        // A browser may send the key and the priority cross-origin and read the X-Ablation line back.
+        // A browser sends the priority cross-origin and reads the X-Ablation line back.
         try testing.expect(std.mem.indexOf(u8, head, "\r\nAccess-Control-Allow-Headers: " ++ SSE_ALLOW_HEADERS_DEFAULT ++ "\r\n") != null);
         try testing.expect(std.mem.indexOf(u8, head, "\r\nAccess-Control-Expose-Headers: X-Ablation\r\n") != null);
-        try testing.expect(std.mem.indexOf(u8, got, "secret-value") == null);
         conn.noteRequestHeaders("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n\r\n");
-        try testing.expect(conn.ablation_key == null and conn.ablation == null and conn.ablationHeader().len == 0);
+        try testing.expect(conn.ablation == null and conn.ablationHeader().len == 0);
     }
 }
 

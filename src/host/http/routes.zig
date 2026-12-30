@@ -82,7 +82,7 @@ pub const ROUTES = [_]Route{
     .{ .method = .post, .path = "/api/embed", .tag = "Ollama", .description = "Embeddings, current shape (input string or array)", .request_content_type = "application/json" },
     .{ .method = .post, .path = "/api/embeddings", .tag = "Ollama", .description = "Embeddings, legacy shape (prompt)", .request_content_type = "application/json" },
     .{ .method = .post, .path = "/v1/embeddings", .tag = "Embeddings", .description = "Vector embeddings (encoder-only models)", .request_content_type = "application/json" },
-    .{ .method = .post, .path = "/v1/decisions", .tag = "Decisions", .description = "d1 and Clef typed decisions · choice / score / noul questions over a JSON state", .request_content_type = "application/json" },
+    .{ .method = .post, .path = "/v1/decisions", .tag = "Decisions", .description = "typed decisions · choice / score / noul questions over a JSON state", .request_content_type = "application/json" },
     .{ .method = .post, .path = "/v1/systemone", .tag = "Decisions", .description = "Alias for /v1/decisions", .request_content_type = "application/json" },
     .{ .method = .post, .path = "/tokenize", .tag = "Tokenizer", .description = "Tokenize a string", .request_content_type = "application/json" },
     .{ .method = .post, .path = "/detokenize", .tag = "Tokenizer", .description = "Detokenize an id sequence", .request_content_type = "application/json" },

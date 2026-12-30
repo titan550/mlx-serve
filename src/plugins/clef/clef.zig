@@ -4,6 +4,7 @@ const mlx = @import("../../mlx/ffi.zig");
 const log = @import("../../sdk/util/log.zig");
 const djson = @import("../../sdk/decision/json.zig");
 const dtrunk = @import("../../sdk/decision/trunk.zig");
+const dhead = @import("../../sdk/decision/head.zig");
 const model = @import("../../sdk/config/model.zig");
 const tokenizer = @import("../../sdk/tokenizer/tokenizer.zig");
 const transformer = @import("../../engines/mlx/transformer.zig");
@@ -218,18 +219,9 @@ fn parseQuestion(a: Allocator, id: []const u8, v: V) !Question {
     return .{ .id = id, .t = t, .instruction = instr, .options = try opts.toOwnedSlice(a) };
 }
 
-const Span = struct { start: usize, end: usize };
-const EncodedQuestion = struct { instruction: Span, options: []Span };
-const Encoded = struct {
-    ids: []u32,
-    questions: []EncodedQuestion,
-    truncated_tokens: usize,
-    fn deinit(self: *Encoded, a: Allocator) void {
-        a.free(self.ids);
-        for (self.questions) |q| a.free(q.options);
-        a.free(self.questions);
-    }
-};
+const Span = dhead.Span;
+const EncodedQuestion = dhead.EncodedQuestion;
+const Encoded = dhead.Encoded;
 
 fn tokens(a: Allocator, tok: *const tokenizer.Tokenizer, out: *std.ArrayList(u32), text: []const u8) !void {
     const ids = try tok.encode(a, text);
@@ -238,6 +230,8 @@ fn tokens(a: Allocator, tok: *const tokenizer.Tokenizer, out: *std.ArrayList(u32
 }
 
 fn encode(a: Allocator, tok: *const tokenizer.Tokenizer, state: V, qs: []const Question, media_ids: []const u32, max_length: usize, truncate: bool) !Encoded {
+    // Text-only prompts are the SDK's prompt builder: one format for clef and a text trunk.
+    if (media_ids.len == 0) return dhead.buildPrompt(a, tok, state, qs, max_length, truncate);
     var schema: std.ArrayList(u32) = .empty;
     defer schema.deinit(a);
     var questions: std.ArrayList(EncodedQuestion) = .empty;
@@ -306,284 +300,9 @@ fn encode(a: Allocator, tok: *const tokenizer.Tokenizer, state: V, qs: []const Q
     return .{ .ids = try ids.toOwnedSlice(a), .questions = owned_q, .truncated_tokens = state_ids.len - kept };
 }
 
-fn appendAnswers(a: Allocator, out: *std.ArrayList(u8), qs: []const Question, probabilities: []const []const f64) !void {
-    try out.append(a, '{');
-    for (qs, probabilities, 0..) |q, probs, qi| {
-        if (qi != 0) try out.append(a, ',');
-        try djson.wireString(a, out, q.id);
-        try out.print(a, ":{{\"type\":\"{s}\",", .{@tagName(q.t)});
-        if (q.t == .noul) {
-            try out.print(a, "\"noul\":{d}}}", .{djson.roundProb(probs[0])});
-            continue;
-        }
-        var best: usize = 0;
-        for (probs, 0..) |p, i| if (p > probs[best] or (p == probs[best] and q.options[i].order < q.options[best].order)) {
-            best = i;
-        };
-        if (q.t == .choice) {
-            try out.appendSlice(a, "\"choice\":");
-            try djson.wireString(a, out, q.options[best].id);
-        } else {
-            var score: f64 = 0;
-            for (probs, 0..) |p, i| score += @as(f64, @floatFromInt(i)) * p;
-            try out.print(a, "\"score\":{d},\"legend\":{{", .{djson.roundProb(score)});
-            for (q.options, 0..) |o, i| {
-                if (i != 0) try out.append(a, ',');
-                try djson.wireString(a, out, o.id);
-                try out.append(a, ':');
-                try json(a, out, o.description, 0);
-            }
-            try out.append(a, '}');
-        }
-        try out.print(a, ",\"confidence\":{d},\"probabilities\":{{", .{djson.roundProb(probs[best])});
-        for (0..q.options.len) |order| {
-            for (q.options, 0..) |o, i| if (o.order == order) {
-                if (order != 0) try out.append(a, ',');
-                try djson.wireString(a, out, o.id);
-                try out.print(a, ":{d}", .{djson.roundProb(probs[i])});
-                break;
-            };
-        }
-        try out.appendSlice(a, "}}");
-    }
-    try out.append(a, '}');
-}
-
-const HeadConfig = struct {
-    hidden_size: c_int,
-    width: c_int,
-    routing_layers: usize,
-    layers: usize,
-    heads: c_int,
-    feedforward: c_int,
-
-    fn validate(self: HeadConfig, hidden: u32) !void {
-        if (self.hidden_size != hidden or self.width <= 0 or self.width > 8192 or self.heads <= 0 or @rem(self.width, self.heads) != 0 or
-            self.feedforward <= 0 or self.feedforward > 65536 or self.routing_layers > 32 or self.layers == 0 or self.layers > 32) return error.ClefBadHeadConfig;
-    }
-};
 
 // Keep temporary array handles for one head evaluation; the backbone's caches have already been released.
-const Ops = struct {
-    a: Allocator,
-    s: S,
-    arrays: std.ArrayList(A) = .empty,
 
-    fn deinit(self: *Ops) void {
-        for (self.arrays.items) |x| free(x);
-        self.arrays.deinit(self.a);
-    }
-    fn own(self: *Ops, x: A) !A {
-        errdefer free(x);
-        try self.arrays.append(self.a, x);
-        return x;
-    }
-    fn binary(self: *Ops, comptime f: anytype, x: A, y: A) !A {
-        var out = mlx.mlx_array_new();
-        errdefer free(out);
-        try mlx.check(f(&out, x, y, self.s));
-        try self.arrays.append(self.a, out);
-        return out;
-    }
-    fn unary(self: *Ops, comptime f: anytype, x: A) !A {
-        var out = mlx.mlx_array_new();
-        errdefer free(out);
-        try mlx.check(f(&out, x, self.s));
-        try self.arrays.append(self.a, out);
-        return out;
-    }
-    fn scalar(self: *Ops, x: A, value: f32) !A {
-        const f = mlx.mlx_array_new_float(value);
-        defer free(f);
-        return self.own(try dtrunk.astype(f, mlx.mlx_array_dtype(x), self.s));
-    }
-    fn add(self: *Ops, x: A, y: A) !A {
-        return self.binary(mlx.mlx_add, x, y);
-    }
-    fn mul(self: *Ops, x: A, y: A) !A {
-        return self.binary(mlx.mlx_multiply, x, y);
-    }
-    fn reshape(self: *Ops, x: A, shape: []const c_int) !A {
-        return self.own(try dtrunk.reshape(x, shape, self.s));
-    }
-    fn transpose(self: *Ops, x: A, axes: []const c_int) !A {
-        return self.own(try dtrunk.transposeAxes(x, axes, self.s));
-    }
-    fn rows(self: *Ops, x: A, start: usize, end: usize) !A {
-        const shape = mlx.getShape(x);
-        var stops: [4]c_int = undefined;
-        @memcpy(stops[0..shape.len], shape);
-        stops[0] = @intCast(end);
-        const starts = [_]c_int{ @intCast(start), 0, 0, 0 };
-        const strides = [_]c_int{ 1, 1, 1, 1 };
-        var out = mlx.mlx_array_new();
-        errdefer free(out);
-        try mlx.check(mlx.mlx_slice(&out, x, &starts, shape.len, &stops, shape.len, &strides, shape.len, self.s));
-        try self.arrays.append(self.a, out);
-        return out;
-    }
-    fn reduce(self: *Ops, comptime f: anytype, x: A, axis: c_int) !A {
-        var out = mlx.mlx_array_new();
-        errdefer free(out);
-        try mlx.check(f(&out, x, axis, true, self.s));
-        try self.arrays.append(self.a, out);
-        return out;
-    }
-    fn meanSpan(self: *Ops, x: A, span: Span) !A {
-        return self.reduce(mlx.mlx_mean_axis, try self.rows(x, span.start, span.end), 0);
-    }
-    fn cat(self: *Ops, xs: []const A, axis: c_int) !A {
-        const vec = mlx.mlx_vector_array_new_data(xs.ptr, xs.len);
-        defer _ = mlx.mlx_vector_array_free(vec);
-        var out = mlx.mlx_array_new();
-        errdefer free(out);
-        try mlx.check(mlx.mlx_concatenate_axis(&out, vec, axis, self.s));
-        try self.arrays.append(self.a, out);
-        return out;
-    }
-    fn softmax(self: *Ops, x: A, axis: c_int) !A {
-        var out = mlx.mlx_array_new();
-        errdefer free(out);
-        try mlx.check(mlx.mlx_softmax_axis(&out, x, axis, true, self.s));
-        try self.arrays.append(self.a, out);
-        return out;
-    }
-    fn norm(self: *Ops, x: A) !A {
-        return self.unary(mlx.mlx_sqrt, try self.reduce(mlx.mlx_sum_axis, try self.mul(x, x), -1));
-    }
-    fn normalize(self: *Ops, x: A) !A {
-        const denom = try self.binary(mlx.mlx_maximum, try self.norm(x), try self.scalar(x, 1e-12));
-        return self.binary(mlx.mlx_divide, x, denom);
-    }
-};
-
-fn weight(weights: *const model.Weights, base: []const u8, suffix_: []const u8) !A {
-    var buf: [256]u8 = undefined;
-    return weights.get(try std.fmt.bufPrint(&buf, "{s}{s}", .{ base, suffix_ })) orelse error.ClefMissingHeadWeight;
-}
-
-fn checkWeight(weights: *const model.Weights, base: []const u8, suffix_: []const u8, shape: []const c_int) !void {
-    if (!std.mem.eql(c_int, mlx.getShape(try weight(weights, base, suffix_)), shape)) return error.ClefBadHeadWeight;
-}
-
-fn checkNorm(weights: *const model.Weights, base: []const u8, width: c_int) !void {
-    try checkWeight(weights, base, ".weight", &.{width});
-    try checkWeight(weights, base, ".bias", &.{width});
-}
-
-fn checkLinear(weights: *const model.Weights, base: []const u8, input: c_int, output: c_int, bias: bool) !void {
-    try checkWeight(weights, base, ".weight", &.{ output, input });
-    if (bias) try checkWeight(weights, base, ".bias", &.{output});
-}
-
-fn checkAttention(weights: *const model.Weights, base: []const u8, width: c_int) !void {
-    try checkWeight(weights, base, ".in_proj_weight", &.{ 3 * width, width });
-    try checkWeight(weights, base, ".in_proj_bias", &.{3 * width});
-    try checkWeight(weights, base, ".out_proj.weight", &.{ width, width });
-    try checkWeight(weights, base, ".out_proj.bias", &.{width});
-}
-
-fn checkHead(weights: *const model.Weights, c: HeadConfig) !void {
-    try checkNorm(weights, "hidden_norm", c.hidden_size);
-    for ([_][]const u8{ "memory_projection", "question_projection", "option_question_projection", "global_projection", "option_context_projection", "option_lexical_projection" }) |name| try checkLinear(weights, name, c.hidden_size, c.width, false);
-    try checkWeight(weights, "type_embedding", ".weight", &.{ 3, c.width });
-    for ([_][]const u8{ "option_summary_norm", "field_norm", "option_norm" }) |name| try checkNorm(weights, name, c.width);
-    try checkLinear(weights, "residual_scorer.0", 4 * c.width, c.width, true);
-    try checkLinear(weights, "residual_scorer.3", c.width, 1, true);
-    for ([_][]const u8{ "prior_logit_scale", "joint_logit_scale", "residual_gate" }) |name| try checkWeight(weights, name, "", &.{});
-    var buf: [256]u8 = undefined;
-    for (0..c.routing_layers) |i| {
-        for ([_][]const u8{ "query_norm", "memory_norm", "feedforward_norm" }) |name| try checkNorm(weights, try std.fmt.bufPrint(&buf, "evidence_layers.{d}.{s}", .{ i, name }), c.width);
-        try checkAttention(weights, try std.fmt.bufPrint(&buf, "evidence_layers.{d}.attention", .{i}), c.width);
-        try checkLinear(weights, try std.fmt.bufPrint(&buf, "evidence_layers.{d}.feedforward.0", .{i}), c.width, c.feedforward, true);
-        try checkLinear(weights, try std.fmt.bufPrint(&buf, "evidence_layers.{d}.feedforward.3", .{i}), c.feedforward, c.width, true);
-    }
-    for (0..c.layers) |i| {
-        for ([_][]const u8{ "norm1", "norm2", "norm3" }) |name| try checkNorm(weights, try std.fmt.bufPrint(&buf, "layers.{d}.{s}", .{ i, name }), c.width);
-        for ([_][]const u8{ "self_attn", "multihead_attn" }) |name| try checkAttention(weights, try std.fmt.bufPrint(&buf, "layers.{d}.{s}", .{ i, name }), c.width);
-        try checkLinear(weights, try std.fmt.bufPrint(&buf, "layers.{d}.linear1", .{i}), c.width, c.feedforward, true);
-        try checkLinear(weights, try std.fmt.bufPrint(&buf, "layers.{d}.linear2", .{i}), c.feedforward, c.width, true);
-    }
-}
-
-const Head = struct {
-    weights: *const model.Weights,
-    config: HeadConfig,
-    ops: *Ops,
-    gelu: mlx.mlx_closure,
-
-    fn linear(self: Head, x: A, name: []const u8) !A {
-        const wt = try self.ops.transpose(try weight(self.weights, name, ".weight"), &.{ 1, 0 });
-        const bias = weight(self.weights, name, ".bias") catch null;
-        if (bias) |b| {
-            var out = mlx.mlx_array_new();
-            errdefer free(out);
-            try mlx.check(mlx.mlx_addmm(&out, b, x, wt, 1, 1, self.ops.s));
-            try self.ops.arrays.append(self.ops.a, out);
-            return out;
-        }
-        return self.ops.binary(mlx.mlx_matmul, x, wt);
-    }
-    fn norm(self: Head, x: A, name: []const u8) !A {
-        return self.ops.own(try dtrunk.layerNorm(x, try weight(self.weights, name, ".weight"), try weight(self.weights, name, ".bias"), 1e-5, self.ops.s));
-    }
-    fn attention(self: Head, query: A, memory: A, name: []const u8) !A {
-        const o = self.ops;
-        const w = try weight(self.weights, name, ".in_proj_weight");
-        const b = try weight(self.weights, name, ".in_proj_bias");
-        const d = self.config.width;
-        const nh = self.config.heads;
-        var qkv: [3]A = undefined;
-        for (0..3) |i| {
-            const x = if (i == 0) query else memory;
-            const wt = try o.transpose(try o.rows(w, i * @as(usize, @intCast(d)), (i + 1) * @as(usize, @intCast(d))), &.{ 1, 0 });
-            const bi = try o.rows(b, i * @as(usize, @intCast(d)), (i + 1) * @as(usize, @intCast(d)));
-            const projected = try o.own(try dtrunk.linear(x, wt, bi, o.s));
-            qkv[i] = try o.transpose(try o.reshape(projected, &.{ 1, mlx.getShape(x)[0], nh, @divExact(d, nh) }), &.{ 0, 2, 1, 3 });
-        }
-        var attended = mlx.mlx_array_new();
-        {
-            errdefer free(attended);
-            try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attended, qkv[0], qkv[1], qkv[2], 1.0 / @sqrt(@as(f32, @floatFromInt(@divExact(d, nh)))), "", .{}, .{}, false, o.s));
-            try o.arrays.append(o.a, attended);
-        }
-        const flat = try o.reshape(try o.transpose(attended, &.{ 0, 2, 1, 3 }), &.{ mlx.getShape(query)[0], d });
-        const wt = try o.transpose(try weight(self.weights, name, ".out_proj.weight"), &.{ 1, 0 });
-        var out = mlx.mlx_array_new();
-        errdefer free(out);
-        try mlx.check(mlx.mlx_addmm(&out, try weight(self.weights, name, ".out_proj.bias"), flat, wt, 1, 1, o.s));
-        try o.arrays.append(o.a, out);
-        return out;
-    }
-    fn feedforward(self: Head, x: A, first: []const u8, second: []const u8) !A {
-        const input = mlx.mlx_vector_array_new_data(&.{try self.linear(x, first)}, 1);
-        defer _ = mlx.mlx_vector_array_free(input);
-        var output = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(output);
-        try mlx.check(mlx.mlx_closure_apply(&output, self.gelu, input));
-        var g = mlx.mlx_array_new();
-        {
-            errdefer free(g);
-            try mlx.check(mlx.mlx_vector_array_get(&g, output, 0));
-            try self.ops.arrays.append(self.ops.a, g);
-        }
-        return self.linear(g, second);
-    }
-};
-
-fn geluClosure(res: *mlx.mlx_vector_array, input: mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
-    const s: *S = @ptrCast(@alignCast(payload.?));
-    var x = mlx.mlx_array_new();
-    defer free(x);
-    mlx.check(mlx.mlx_vector_array_get(&x, input, 0)) catch return -1;
-    var o = Ops{ .a = std.heap.page_allocator, .s = s.* };
-    defer o.deinit();
-    const scaled = o.binary(mlx.mlx_divide, x, o.scalar(x, @sqrt(@as(f32, 2))) catch return -1) catch return -1;
-    const cdf = o.add(o.unary(mlx.mlx_erf, scaled) catch return -1, o.scalar(x, 1) catch return -1) catch return -1;
-    const result = o.binary(mlx.mlx_divide, o.mul(x, cdf) catch return -1, o.scalar(x, 2) catch return -1) catch return -1;
-    res.* = mlx.mlx_vector_array_new_data(&.{result}, 1);
-    return 0;
-}
 
 pub const Engine = struct {
     allocator: Allocator,
@@ -591,7 +310,7 @@ pub const Engine = struct {
     config: model.ModelConfig,
     weights: model.Weights,
     head_weights: model.Weights,
-    head_config: HeadConfig,
+    head_config: dhead.HeadConfig,
     xfm: transformer.Transformer,
     tok: tokenizer.Tokenizer,
     vision: ?qwen_vision.QwenVision = null,
@@ -614,15 +333,17 @@ pub const Engine = struct {
         var reader = f.reader(io, &rb);
         const bytes = try reader.interface.allocRemaining(a, .limited(65536));
         defer a.free(bytes);
-        const parsed = try std.json.parseFromSlice(HeadConfig, a, bytes, .{ .ignore_unknown_fields = true });
+        const parsed = try std.json.parseFromSlice(dhead.HeadConfig, a, bytes, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         self.head_config = parsed.value;
+        // The parameter-free format belongs to a text trunk; a clef pack must ship the joint layout.
+        if (std.mem.eql(u8, self.config.model_type, "clef") and self.head_config.format != .joint_schema) return error.ClefBadHeadConfig;
         try self.head_config.validate(self.config.hidden_size);
         const head_path = try std.fmt.allocPrint(a, "{s}/joint_head.safetensors", .{dir});
         defer a.free(head_path);
         self.head_weights = try model.loadWeightsSingleFile(a, head_path);
         errdefer self.head_weights.deinit();
-        try checkHead(&self.head_weights, self.head_config);
+        try dhead.checkHead(&self.head_weights, self.head_config);
         var it = self.head_weights.map.valueIterator();
         while (it.next()) |w| {
             const cast = try dtrunk.astype(w.*, .bfloat16, s);
@@ -638,7 +359,7 @@ pub const Engine = struct {
         errdefer self.weights.deinit();
         self.xfm = try plugin_driver.loadWith(io, a, &self.config, dir, mlx.gpuStream(), &self.weights);
         errdefer self.xfm.deinit();
-        const raw_gelu = mlx.mlx_closure_new_func_payload(&geluClosure, &self.stream, null);
+        const raw_gelu = mlx.mlx_closure_new_func_payload(&dhead.geluClosure, &self.stream, null);
         defer _ = mlx.mlx_closure_free(raw_gelu);
         self.gelu = .{};
         errdefer _ = mlx.mlx_closure_free(self.gelu);
@@ -720,7 +441,7 @@ pub const Engine = struct {
     }
 
     fn hidden(self: *Engine, a: Allocator, ids: []const u32, images: []const chat.ImageData) !A {
-        var media_ops = Ops{ .a = a, .s = self.stream };
+        var media_ops = dhead.Ops.init(a, self.stream);
         defer media_ops.deinit();
         const grids = try a.alloc(mrope.ImageGrid, images.len);
         defer a.free(grids);
@@ -775,20 +496,6 @@ pub const Engine = struct {
         return output;
     }
 
-    fn lexical(self: *Engine, o: *Ops, ids: []const u32) !A {
-        const index = try o.own(mlx.mlx_array_new_data(ids.ptr, &[_]c_int{@intCast(ids.len)}, 1, .uint32));
-        const w = try o.own(try dtrunk.take(self.xfm.lm_head_w, index, 0, o.s));
-        if (self.xfm.lm_head_s.ctx == null) return w;
-        const scales = try o.own(try dtrunk.take(self.xfm.lm_head_s, index, 0, o.s));
-        const biases = if (self.xfm.lm_head_b.ctx != null) try o.own(try dtrunk.take(self.xfm.lm_head_b, index, 0, o.s)) else A{};
-        const qp = params.computeQuantParams(.of(&self.config), self.xfm.lm_head_w, self.xfm.lm_head_s, self.config.hidden_size);
-        var out = mlx.mlx_array_new();
-        errdefer free(out);
-        try mlx.check(mlx.mlx_dequantize(&out, w, scales, biases, mlx.mlx_optional_int.some(@intCast(qp.group_size)), mlx.mlx_optional_int.some(@intCast(qp.bits)), qp.mode.cstr(), .{}, .{ .value = .bfloat16, .has_value = true }, o.s));
-        try o.arrays.append(o.a, out);
-        return out;
-    }
-
     fn score(self: *Engine, a: Allocator, enc: *const Encoded, qs: []const Question, images: []const chat.ImageData) ![][]f64 {
         const hidden_states = try self.hidden(a, enc.ids, images);
         defer free(hidden_states);
@@ -796,108 +503,7 @@ pub const Engine = struct {
     }
 
     fn scoreHidden(self: *Engine, a: Allocator, enc: *const Encoded, qs: []const Question, hidden_states: A) ![][]f64 {
-        var o = Ops{ .a = a, .s = self.stream };
-        defer o.deinit();
-        const head = Head{ .weights = &self.head_weights, .config = self.head_config, .ops = &o, .gelu = self.gelu };
-        const h = try head.norm(try o.reshape(hidden_states, &.{ @intCast(enc.ids.len), @intCast(self.config.hidden_size) }), "hidden_norm");
-        const memory = try head.linear(h, "memory_projection");
-        const global = try o.rows(h, enc.ids.len - 1, enc.ids.len);
-        const vectors = try a.alloc(A, qs.len);
-        defer a.free(vectors);
-        const lexical_options = try a.alloc(A, qs.len);
-        defer a.free(lexical_options);
-        const option_queries = try a.alloc(A, qs.len);
-        defer a.free(option_queries);
-        for (enc.questions, 0..) |q, i| {
-            vectors[i] = try o.meanSpan(h, q.instruction);
-            const contexts = try a.alloc(A, q.options.len);
-            defer a.free(contexts);
-            const lexical_rows = try a.alloc(A, q.options.len);
-            defer a.free(lexical_rows);
-            for (q.options, 0..) |span, j| {
-                contexts[j] = try o.meanSpan(h, span);
-                lexical_rows[j] = try o.reduce(mlx.mlx_mean_axis, try self.lexical(&o, enc.ids[span.start..span.end]), 0);
-            }
-            lexical_options[i] = try o.cat(lexical_rows, 0);
-            option_queries[i] = try o.add(try o.add(try head.linear(try o.cat(contexts, 0), "option_context_projection"), try head.linear(lexical_options[i], "option_lexical_projection")), try head.linear(vectors[i], "option_question_projection"));
-        }
-        var routed = try o.cat(option_queries, 0);
-        var b1: [256]u8 = undefined;
-        var b2: [256]u8 = undefined;
-        for (0..self.head_config.routing_layers) |i| {
-            const m = try head.norm(memory, try std.fmt.bufPrint(&b1, "evidence_layers.{d}.memory_norm", .{i}));
-            const q = try head.norm(routed, try std.fmt.bufPrint(&b1, "evidence_layers.{d}.query_norm", .{i}));
-            routed = try o.add(routed, try head.attention(q, m, try std.fmt.bufPrint(&b1, "evidence_layers.{d}.attention", .{i})));
-            const n = try head.norm(routed, try std.fmt.bufPrint(&b1, "evidence_layers.{d}.feedforward_norm", .{i}));
-            routed = try o.add(routed, try head.feedforward(n, try std.fmt.bufPrint(&b1, "evidence_layers.{d}.feedforward.0", .{i}), try std.fmt.bufPrint(&b2, "evidence_layers.{d}.feedforward.3", .{i})));
-        }
-        const base_fields = try head.linear(try o.cat(vectors, 0), "question_projection");
-        const options = try a.alloc(A, qs.len);
-        defer a.free(options);
-        const summaries = try a.alloc(A, qs.len);
-        defer a.free(summaries);
-        var offset: usize = 0;
-        for (qs, 0..) |q, i| {
-            options[i] = try o.rows(routed, offset, offset + q.options.len);
-            offset += q.options.len;
-            const field = try o.transpose(try o.rows(base_fields, i, i + 1), &.{ 1, 0 });
-            const dots = try o.binary(mlx.mlx_matmul, options[i], field);
-            const w = try o.softmax(try o.binary(mlx.mlx_divide, dots, try o.scalar(dots, @sqrt(@as(f32, @floatFromInt(self.head_config.width))))), 0);
-            summaries[i] = try o.reduce(mlx.mlx_sum_axis, try o.mul(w, options[i]), 0);
-        }
-        const types = try a.alloc(u32, qs.len);
-        defer a.free(types);
-        for (qs, types) |q, *t| t.* = @backingInt(q.t);
-        const type_ids = try o.own(mlx.mlx_array_new_data(types.ptr, &[_]c_int{@intCast(types.len)}, 1, .uint32));
-        const type_embeddings = try o.own(try dtrunk.take(try weight(&self.head_weights, "type_embedding", ".weight"), type_ids, 0, o.s));
-        var fields = try o.add(try o.add(try o.add(base_fields, try head.norm(try o.cat(summaries, 0), "option_summary_norm")), try head.linear(global, "global_projection")), type_embeddings);
-        for (0..self.head_config.layers) |i| {
-            const norm1 = try head.norm(fields, try std.fmt.bufPrint(&b1, "layers.{d}.norm1", .{i}));
-            fields = try o.add(fields, try head.attention(norm1, norm1, try std.fmt.bufPrint(&b1, "layers.{d}.self_attn", .{i})));
-            const norm2 = try head.norm(fields, try std.fmt.bufPrint(&b1, "layers.{d}.norm2", .{i}));
-            fields = try o.add(fields, try head.attention(norm2, memory, try std.fmt.bufPrint(&b1, "layers.{d}.multihead_attn", .{i})));
-            const norm3 = try head.norm(fields, try std.fmt.bufPrint(&b1, "layers.{d}.norm3", .{i}));
-            fields = try o.add(fields, try head.feedforward(norm3, try std.fmt.bufPrint(&b1, "layers.{d}.linear1", .{i}), try std.fmt.bufPrint(&b2, "layers.{d}.linear2", .{i})));
-        }
-        fields = try head.norm(fields, "field_norm");
-        const prior_weight = try weight(&self.head_weights, "prior_logit_scale", "");
-        const joint_weight = try weight(&self.head_weights, "joint_logit_scale", "");
-        const max_log = try o.scalar(prior_weight, @log(@as(f32, 100)));
-        const prior_scale = try o.unary(mlx.mlx_exp, try o.binary(mlx.mlx_minimum, prior_weight, max_log));
-        const joint_scale = try o.unary(mlx.mlx_exp, try o.binary(mlx.mlx_minimum, joint_weight, max_log));
-        const gate = try o.unary(mlx.mlx_sigmoid, try weight(&self.head_weights, "residual_gate", ""));
-        var probs: std.ArrayList([]f64) = .empty;
-        errdefer {
-            for (probs.items) |p| a.free(p);
-            probs.deinit(a);
-        }
-        try probs.ensureTotalCapacityPrecise(a, qs.len);
-        for (qs, 0..) |q, i| {
-            const anchor = try o.transpose(try o.normalize(try o.add(vectors[i], global)), &.{ 1, 0 });
-            const prior = try o.mul(prior_scale, try o.binary(mlx.mlx_matmul, try o.normalize(lexical_options[i]), anchor));
-            const opts = try head.norm(options[i], "option_norm");
-            const field = try o.rows(fields, i, i + 1);
-            var rf = mlx.mlx_array_new();
-            {
-                errdefer free(rf);
-                try mlx.check(mlx.mlx_broadcast_to(&rf, field, mlx.getShape(opts).ptr, mlx.getShape(opts).len, o.s));
-                try o.arrays.append(o.a, rf);
-            }
-            const prod = try o.mul(rf, opts);
-            const denom = try o.binary(mlx.mlx_maximum, try o.mul(try o.norm(rf), try o.norm(opts)), try o.scalar(opts, 1e-8));
-            const cosine = try o.binary(mlx.mlx_divide, try o.reduce(mlx.mlx_sum_axis, prod, -1), denom);
-            const diff = try o.unary(mlx.mlx_abs, try o.binary(mlx.mlx_subtract, rf, opts));
-            const features = try o.cat(&.{ rf, opts, prod, diff }, -1);
-            const residual = try head.feedforward(features, "residual_scorer.0", "residual_scorer.3");
-            const logits = try o.add(prior, try o.mul(gate, try o.add(try o.mul(joint_scale, cosine), residual)));
-            const p = try o.softmax(try o.own(try dtrunk.astype(logits, .float32, o.s)), 0);
-            try mlx.check(mlx.mlx_array_eval(p));
-            const values = mlx.mlx_array_data_float32(p).?[0..q.options.len];
-            const result = try a.alloc(f64, values.len);
-            for (values, result) |x, *y| y.* = x;
-            probs.appendAssumeCapacity(result);
-        }
-        return probs.toOwnedSlice(a);
+        return dhead.scoreHidden(a, self.stream, &self.head_weights, self.head_config, self.gelu, enc, qs, hidden_states, self.xfm.lm_head_w, self.xfm.lm_head_s, self.xfm.lm_head_b, &self.config, @intCast(self.config.hidden_size), null);
     }
 
     pub fn predict(self: *Engine, a: Allocator, model_id: []const u8, state: V, questions: *const Questions, max_length: usize, truncate: bool, images: []const chat.ImageData) ![]u8 {
@@ -915,7 +521,7 @@ pub const Engine = struct {
         try out.appendSlice(a, "{\"model\":");
         try djson.wireString(a, &out, model_id);
         try out.appendSlice(a, ",\"answers\":");
-        try appendAnswers(a, &out, questions.qs, probs);
+        try dhead.appendAnswers(a, &out, questions.qs, probs);
         try out.print(a, ",\"usage\":{{\"input_tokens\":{d},\"output_tokens\":0", .{enc.ids.len});
         if (enc.truncated_tokens != 0) try out.print(a, ",\"truncated_tokens\":{d}", .{enc.truncated_tokens});
         try out.appendSlice(a, "}}");
@@ -952,7 +558,7 @@ test "clef: rendering, option ordering and confidence follow the joint schema co
     try std.testing.expectEqualStrings("{\"option_id\":\"z\"}", qs.qs[0].options[1].text);
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(a);
-    try appendAnswers(a, &out, qs.qs, &.{ &.{ 0.5, 0.5 }, &.{ 0.25, 0.75 } });
+    try dhead.appendAnswers(a, &out, qs.qs, &.{ &.{ 0.5, 0.5 }, &.{ 0.25, 0.75 } });
     const answer = try std.json.parseFromSlice(V, a, out.items, .{});
     defer answer.deinit();
     const q = answer.value.object.get("q").?.object;
@@ -983,7 +589,7 @@ fn checkSchemaAllocation(a: Allocator) !void {
     defer qs.deinit(a);
     var answer: std.ArrayList(u8) = .empty;
     defer answer.deinit(a);
-    try appendAnswers(a, &answer, qs.qs, &.{ &.{ 0.25, 0.75 }, &.{ 0.75, 0.25 } });
+    try dhead.appendAnswers(a, &answer, qs.qs, &.{ &.{ 0.25, 0.75 }, &.{ 0.75, 0.25 } });
 }
 
 test "clef: schema allocation failures release partial questions and answers" {
@@ -991,13 +597,13 @@ test "clef: schema allocation failures release partial questions and answers" {
 }
 
 test "clef: reject incompatible head geometry before allocating the model" {
-    const valid = HeadConfig{ .hidden_size = 4096, .width = 1024, .routing_layers = 2, .layers = 4, .heads = 16, .feedforward = 4096 };
+    const valid = dhead.HeadConfig{ .hidden_size = 4096, .width = 1024, .routing_layers = 2, .layers = 4, .heads = 16, .feedforward = 4096 };
     try valid.validate(4096);
-    try std.testing.expectError(error.ClefBadHeadConfig, valid.validate(5120));
+    try std.testing.expectError(error.BadHeadConfig, valid.validate(5120));
     for ([_]c_int{ 0, -1, 3, 2048 }) |heads| {
         var invalid = valid;
         invalid.heads = heads;
-        try std.testing.expectError(error.ClefBadHeadConfig, invalid.validate(4096));
+        try std.testing.expectError(error.BadHeadConfig, invalid.validate(4096));
     }
 }
 

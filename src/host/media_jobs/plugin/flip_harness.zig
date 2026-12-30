@@ -1,4 +1,4 @@
-//! Shared golden-fixture harness for `flip_test.zig` (pure-SDK media plugins) and `clef_flip_test.zig` (clef),
+//! Shared golden-fixture harness for `flip_test.zig` (pure-SDK media plugins) and `src/plugins/clef/flip_test.zig` (clef),
 //! carrying no plugin imports of its own.
 
 const std = @import("std");

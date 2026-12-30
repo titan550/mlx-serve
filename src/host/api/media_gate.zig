@@ -25,6 +25,8 @@ pub const TextGenTarget = struct {
     /// or the entry isn't loaded yet, in which case stubs default to
     /// "assume text until the arch hint or a load says otherwise".
     has_text_lm: bool = true,
+    /// A transformer, engine-backed LM or decision trunk is resident right now (ready-independent).
+    resident_text: bool = false,
 };
 
 /// Reason a text-generation route must reject this model with a 400, or
@@ -99,7 +101,8 @@ pub fn textGenRejectReason(t: TextGenTarget) ?[]const u8 {
         if (t.has_video_engine) break :blk .video;
         if (t.has_mesh_engine) break :blk .mesh;
         if (t.has_audio_engine) break :blk .audio;
-        if (t.has_decision_engine) break :blk .decision;
+        // A text trunk that also serves decisions is chat-capable: decision-only is a modality without a text LM.
+        if (t.has_decision_engine and !t.resident_text) break :blk .decision;
         break :blk media_mod.modalityFromType(t.arch_hint);
     };
     if (modality) |m| return switch (m) {
@@ -126,8 +129,9 @@ pub fn textGenTargetOf(lm: *LoadedModel) TextGenTarget {
         .has_audio_engine = PluginEngine.serves(lm.media_plugin, media_mod.Modality.audio),
         .has_video_engine = PluginEngine.serves(lm.media_plugin, media_mod.Modality.video),
         .has_mesh_engine = PluginEngine.serves(lm.media_plugin, media_mod.Modality.mesh),
-        .has_decision_engine = PluginEngine.serves(lm.media_plugin, media_mod.Modality.decision),
+        .has_decision_engine = PluginEngine.serves(lm.media_plugin, media_mod.Modality.decision) or model_registry_mod.decisionTrunkCapable(lm),
         .has_text_lm = lm.state != .ready or lm.transformer != null or lm.engineBacked(),
+        .resident_text = lm.transformer != null or lm.engineBacked() or model_registry_mod.decisionTrunkCapable(lm),
     };
 }
 

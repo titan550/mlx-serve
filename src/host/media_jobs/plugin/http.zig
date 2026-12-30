@@ -34,7 +34,7 @@ pub fn handle(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, e: *E
         error.TooManyLoraPaths => return gen.sendError(conn, 400, "too many 'lora_paths' (max 8)"),
         error.BadLoraPathsJson => return gen.sendError(conn, 400, "invalid 'lora_paths' (must be a JSON array of strings)"),
         error.BadLoraScalesJson => return gen.sendError(conn, 400, "invalid 'lora_scales' (numbers, comma/space separated, or a JSON array)"),
-        error.LoraPathsLocalOnly => return gen.sendError(conn, 403, gen.LORA_LOCAL_ONLY_MSG),
+        error.LoraPathsLocalOnly => return gen.sendReasonedError(conn, 403, null, gen.LORA_LOCAL_ONLY_MSG, "LoraPathsLocalOnly"),
         error.OutOfMemory => return err,
     };
     defer for (path_bufs[0..n]) |p| allocator.free(p);

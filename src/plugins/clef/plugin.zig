@@ -53,7 +53,7 @@ const Backend = struct {
 
     pub fn refusal(req: *const abi.Request, l: decision.Limits, err: anyerror) abi.Verdict {
         if (err == error.BadMaxLength) return req.refuseFmt(.unsupported, "invalid max_length", "max_length must be an integer from 1 to {d}", .{l.max_input_tokens});
-        if (err == error.TooManyInputTokens) return req.refuseFmt(.unsupported, "Clef schema and state exceed the context limit", "Clef schema and state exceed the {d}-token context limit", .{l.max_input_tokens});
+        if (err == error.TooManyInputTokens) return req.refuseFmt(.unsupported, "Clef schema and state exceed the context window", "Clef schema and state exceed the {d}-token context window", .{l.max_input_tokens});
         return decision.refusal(req, l, err, message);
     }
 };
@@ -221,5 +221,5 @@ test "clef refusal names the effective limit without a request body" {
     var len: usize = 0;
     const req: abi.Request = .{ .body = .{}, .message = .{ .ptr = &buf, .cap = buf.len, .len = &len } };
     _ = Backend.refusal(&req, .{ .max_input_tokens = 523 }, error.TooManyInputTokens);
-    try testing.expectEqualStrings("Clef schema and state exceed the 523-token context limit", buf[0..len]);
+    try testing.expectEqualStrings("Clef schema and state exceed the 523-token context window", buf[0..len]);
 }
