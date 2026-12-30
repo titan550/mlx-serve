@@ -155,7 +155,7 @@ Marks: **H** no model needed; **E** env-gated on a pack (SKIP without); **R** ne
 - `test_muse_glimmer.sh` **E**, `test_muse_repetition.sh` **E** Muse · `test_glm5_next.sh` **E**
 - `test_flint.sh` **E** · `test_minicpmv4_7.sh` **E** · `test_nemotron_bolt.py` Nemotron 3.5
 - `test_ud_moe.sh` · `test_nvfp4.sh` · `test_dense_bf16.sh` · `test_hadamard_fidelity.sh` (+ `hadamard_fidelity.py`)
-- `test_d1_decisions.sh` POST /v1/decisions
+- `test_d1_decisions.sh` POST /v1/decisions · `test_decisions_trunk.sh` **R** typed decisions on a text trunk (explicit base, retired-alias refusal) · `test_qwen4_ablation.sh` **E** directional ablation through an adapter package `ablation` part on Flash Next
 
 **Vision, audio input, embeddings**
 - `test_vision_all.sh` arch-dispatch sweep · `test_vision.sh` **R** · `test_qwen_vision.sh` · `test_qwen_video_input.sh`

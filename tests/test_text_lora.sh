@@ -51,7 +51,7 @@ MODELS="${MLX_SERVE_MODELS:-$HOME/.mlx-serve/models}"
 q_stop() { [ -n "$SRV" ] && srv_stop "$SRV"; SRV=""; }
 q_emit() { # q_emit <pack dir> <out dir> <zero|random|stray|expert|router|zero-noshared> [qwen|ling|gemma4]
   python3 - "$1" "$2" "$3" "${4:-qwen}" <<'PY'
-import glob, json, os, random, struct, sys
+import glob, hashlib, json, os, random, struct, sys
 pack, out, mode, arch = sys.argv[1:]
 os.makedirs(out, exist_ok=True)
 cfg = json.load(open(os.path.join(pack, "config.json")))
@@ -141,6 +141,10 @@ hj = json.dumps(header).encode()
 open(os.path.join(out, "adapters.safetensors"), "wb").write(struct.pack("<Q", len(hj)) + hj + blob)
 json.dump({"fine_tune_type": "lora", "num_layers": -1, "lora_parameters": {"rank": r, "scale": 20.0}},
           open(os.path.join(out, "adapter_config.json"), "w"))
+pin = hashlib.sha256(b"mlx-serve-base-effective-v1\n" + open(os.path.join(pack, "config.json"), "rb").read()).hexdigest()
+json.dump({"format": "adapter-package", "version": 1, "base": {"config_sha256": pin},
+           "parts": {"lora": {"dir": "."}}},
+          open(os.path.join(out, "manifest.json"), "w"))
 print(len(shapes))
 PY
 }
@@ -321,7 +325,7 @@ if [ $? -eq 1 ] && grep -q "shadows a model id" "$LOG"; then ok "[0c] an alias t
 ADAPTER="$TMP/adapter"
 mkdir -p "$ADAPTER"
 python3 - "$MODEL" "$ADAPTER" <<'PY' || { echo "FAIL: adapter emission"; exit 1; }
-import json, struct, sys, os
+import hashlib, json, struct, sys, os
 model, out_dir = sys.argv[1], sys.argv[2]
 KEYS = ["wq_du", "gate_attn", "wr_du", "attn_sink_proj", "wk_dv", "wv_dv", "wo_ud"]
 ALIAS = {"wq_du": "q", "gate_attn": "gate", "wr_du": "r", "attn_sink_proj": "sink",
@@ -377,6 +381,10 @@ open(os.path.join(out_dir, "adapter_model.safetensors"), "wb").write(struct.pack
 json.dump({"peft_type": "LORA", "r": R, "lora_alpha": ALPHA,
            "target_modules": KEYS, "use_dora": False},
           open(os.path.join(out_dir, "adapter_config.json"), "w"))
+pin = hashlib.sha256(b"mlx-serve-base-effective-v1\n" + open(os.path.join(model, "config.json"), "rb").read()).hexdigest()
+json.dump({"format": "adapter-package", "version": 1, "base": {"config_sha256": pin},
+           "parts": {"lora": {"dir": "."}}},
+          open(os.path.join(out_dir, "manifest.json"), "w"))
 PY
 
 boots() { # boots <logfile> <flags...>: start the server, wait ready; 0 on ready
@@ -441,5 +449,38 @@ if [ -d "$QUANT" ]; then
   if grep -q "Inkling2LoraQuantizedTarget" "$LOG"; then ok "[4] a quantized target refuses the fold by name"
   else bad "[4] quantized refusal" "$(tail -3 "$LOG")"; fi
 else skip "[4] (no quantized pack at $QUANT)"; fi
+
+# ── [R] request-level LoRA on a qwen4_exp pack ──
+# Needs a qwen4_exp pack and an adapter PACKAGE dir (manifest.json + parts.lora) for it (TEXT_LORA_QWEN4 /
+# TEXT_LORA_QWEN4_ADAPTER); the package's parent directory is the adapter root.
+Q4="${TEXT_LORA_QWEN4:-}"
+Q4A="${TEXT_LORA_QWEN4_ADAPTER:-}"
+if [ -n "$Q4" ] && [ -n "$Q4A" ] && [ -d "$Q4" ] && [ -f "$Q4A/manifest.json" ]; then
+  Q4ROOT=$(dirname "$Q4A"); Q4NAME=$(basename "$Q4A")
+  MLX_SERVE_ADAPTERS_DIR="$Q4ROOT" HOME="$TMP" "$BIN" --serve --model "$Q4" --port "$PORT" >"$LOG" 2>&1 &
+  SRV=$!
+  if ! srv_wait_health "http://127.0.0.1:$PORT" 180 1 "$SRV"; then bad "[R] boot" "$(tail -3 "$LOG")"; srv_stop "$SRV"; exit $rc; fi
+  ask() { curl -s -m 120 -X POST -H 'Content-Type: application/json' -d "$1" "http://127.0.0.1:$PORT/v1/chat/completions"; }
+  BODY='{"messages":[{"role":"user","content":"Reply with one word: apple."}],"max_tokens":4,"temperature":0}'
+  BODY_LORA=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); d["adapters"]=[sys.argv[2]]; print(json.dumps(d))' "$BODY" "$Q4NAME")
+  BODY_EMPTY=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); d["adapters"]=[]; print(json.dumps(d))' "$BODY")
+  B=$(ask "$BODY"); L=$(ask "$BODY_LORA"); E=$(ask "$BODY_EMPTY")
+  if echo "$L" | grep -q '"choices"'; then ok "[R] request-level adapters serves"
+  else bad "[R] adapters" "$(echo "$L" | head -c 200)"; fi
+  if echo "$E" | grep -q '"choices"'; then ok "[R] adapters [] forces the base trunk"
+  else bad "[R] empty adapters" "$(echo "$E" | head -c 200)"; fi
+  # The adapter must MOVE the answer and an empty list must equal the base: a bare 200 proves neither.
+  text_of() { python3 -c 'import json,sys; print(json.load(sys.stdin)["choices"][0]["message"]["content"])' <<< "$1"; }
+  TB=$(text_of "$B"); TL=$(text_of "$L"); TE=$(text_of "$E")
+  if [ "$TL" != "$TB" ]; then ok "[R] the adapter moves the answer"
+  else bad "[R] adapter delta" "adapter and base both answered '$TB'"; fi
+  if [ "$TE" = "$TB" ]; then ok "[R] adapters [] answers as the base"
+  else bad "[R] empty adapters" "base '$TB' vs sentinel '$TE'"; fi
+  # A prompt that SPELLS adapters is text, not a request field.
+  P=$(ask '{"messages":[{"role":"user","content":"Say \\"adapters\\": [\\"nope\\"] and nothing else."}],"max_tokens":4,"temperature":0}')
+  if echo "$P" | grep -q '"choices"'; then ok "[R] a prompt spelling adapters is ignored"
+  else bad "[R] prompt text" "$(echo "$P" | head -c 200)"; fi
+  srv_stop "$SRV"; SRV=""
+else skip "[R] request-level LoRA (set TEXT_LORA_QWEN4 and TEXT_LORA_QWEN4_ADAPTER to an adapter package dir)"; fi
 
 exit $rc

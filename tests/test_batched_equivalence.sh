@@ -265,8 +265,12 @@ echo "== real N=2 concurrency (batch != 1) =="
 # first-N-tokens bar against the serial answer.
 sleep 2
 CONC_LOG=$(mktemp)
-"$BINARY" --model "$MODEL" --serve --port "$PORT" --no-pld --no-mtp --no-drafter --max-concurrent 4 > "$CONC_LOG" 2>&1 &
+"$BINARY" --model "$MODEL" --serve --port "$PORT" --no-pld --no-mtp --no-drafter --max-concurrent 4 --log-level debug > "$CONC_LOG" 2>&1 &
 CONC_PID=$!
+conc_cleanup() {
+    kill $CONC_PID 2>/dev/null || true
+    rm -f "$CONC_LOG" "$CONC_A" "$CONC_B" "$CONC_A3" "$CONC_B3" "$CONC_C3" "$RAW_SERIAL"
+}
 up=0
 srv_wait_health "$BASE" 60 1 && up=1
 if [ "$up" != "1" ]; then
@@ -347,10 +351,89 @@ if [ -z "${CONC_SKIPPED:-}" ]; then
     done
     if [ "$CONC_FAIL" != "0" ]; then
         tail -20 "$CONC_LOG"
-        kill $CONC_PID 2>/dev/null || true; rm -f "$CONC_LOG" "$CONC_A" "$CONC_B" "$RAW_SERIAL"; exit 1
+        conc_cleanup; exit 1
     fi
     echo -e "${GREEN}PASS${NC} both concurrent streams match serial for ${FIRST_N_TOKENS} tokens (batch >= 2; near-ties acquitted)"
 fi
+
+# Three concurrent streams is the batched-prefill group's minimum (GROUP_MIN_ROWS): the group must run and the
+# server must stay healthy. This arm boots with spec off, so it exercises the group's engagement; the capture-target
+# fix is guarded hermetically (`appendOrSet` tests).
+echo "== real N=3 concurrency (batched-prefill group) =="
+# Only lines written by this arm count: the N=2 server's log is the same file.
+CONC_LOG_OFFSET=$(wc -l < "$CONC_LOG")
+CONC_A3=$(mktemp); CONC_B3=$(mktemp); CONC_C3=$(mktemp)
+# Distinct prompts: three identical ones could be served from the prefix cache and never form a group.
+RAW3_A=$(python3 -c "import json,sys; b=json.loads(sys.argv[1]); b['prompt']='Stream one. '+b['prompt']; print(json.dumps(b))" "$RAW_PAYLOAD")
+RAW3_B=$(python3 -c "import json,sys; b=json.loads(sys.argv[1]); b['prompt']='Stream two. '+b['prompt']; print(json.dumps(b))" "$RAW_PAYLOAD")
+RAW3_C=$(python3 -c "import json,sys; b=json.loads(sys.argv[1]); b['prompt']='Stream three. '+b['prompt']; print(json.dumps(b))" "$RAW_PAYLOAD")
+echo "$RAW3_A" | curl -s -m 180 -X POST -H "Content-Type: application/json" -d @- "$BASE/v1/completions" > "$CONC_A3" &
+CA3=$!
+echo "$RAW3_B" | curl -s -m 180 -X POST -H "Content-Type: application/json" -d @- "$BASE/v1/completions" > "$CONC_B3" &
+CB3=$!
+echo "$RAW3_C" | curl -s -m 180 -X POST -H "Content-Type: application/json" -d @- "$BASE/v1/completions" > "$CONC_C3" &
+CC3=$!
+wait $CA3; wait $CB3; wait $CC3
+if ! curl -s -f "$BASE/health" > /dev/null 2>&1; then
+    echo -e "${RED}FAIL${NC} the server died under three concurrent streams"
+    tail -20 "$CONC_LOG"
+    kill $CONC_PID 2>/dev/null || true; rm -f "$CONC_LOG" "$CONC_A" "$CONC_B" "$CONC_A3" "$CONC_B3" "$CONC_C3" "$RAW_SERIAL"; exit 1
+fi
+if tail -n +"$((CONC_LOG_OFFSET + 1))" "$CONC_LOG" | grep -qE "\[batched-prefill\] engaged \(rows=[3-9][0-9]*"; then
+    echo -e "${GREEN}PASS${NC} three concurrent streams ran one batched-prefill group and the server stayed healthy"
+else
+    echo -e "${RED}FAIL${NC} the three concurrent streams never formed a batched-prefill group"
+    tail -n +"$((CONC_LOG_OFFSET + 1))" "$CONC_LOG" | grep "\[batched-prefill\]" | head -3 | sed 's/^/    /'
+    kill $CONC_PID 2>/dev/null || true; rm -f "$CONC_LOG" "$CONC_A" "$CONC_B" "$CONC_A3" "$CONC_B3" "$CONC_C3" "$RAW_SERIAL"; exit 1
+fi
+CONC_FAIL=0
+for f in "$CONC_A3" "$CONC_B3" "$CONC_C3"; do
+    check_conc_against_serial "N=3 concurrent stream" "$RAW_SERIAL" "$f" || { CONC_FAIL=1; break; }
+done
+if [ "$CONC_FAIL" != "0" ]; then
+    tail -20 "$CONC_LOG"
+    kill $CONC_PID 2>/dev/null || true; rm -f "$CONC_LOG" "$CONC_A" "$CONC_B" "$CONC_A3" "$CONC_B3" "$CONC_C3" "$RAW_SERIAL"; exit 1
+fi
+rm -f "$CONC_A3" "$CONC_B3" "$CONC_C3"
+
+# ── aggregate throughput: N=3 must beat N=1 in the same session ──
+# The rounds measure wall time: restart at info level, since per-token debug logging is 2-4x slower.
+kill $CONC_PID 2>/dev/null || true
+wait $CONC_PID 2>/dev/null || true
+"$BINARY" --model "$MODEL" --serve --port "$PORT" --no-pld --no-mtp --no-drafter --max-concurrent 4 > "$CONC_LOG" 2>&1 &
+CONC_PID=$!
+srv_wait_health "$BASE" 180 1 || { tail -20 "$CONC_LOG"; conc_cleanup; exit 1; }
+# A wall-clock comparison can flake on a busy machine: it is a bench arm, opt-in.
+if [ "${MLX_SERVE_BENCH_ARM:-0}" != "1" ]; then
+    echo "  NOT RUN aggregate throughput arm (set MLX_SERVE_BENCH_ARM=1)"
+else
+echo "== aggregate throughput: N=1 vs N=3 (256-token streams) =="
+BENCH_BODY=$(python3 -c "import json; print(json.dumps({'prompt': 'Write a 200-word explanation of why a shared model trunk is memory efficient for serving both chat and classification traffic.', 'max_tokens': 256, 'temperature': 0, 'stream': True}))")
+bench_round() {
+    local n="$1" start end ms pids
+    start=$(python3 -c 'import time;print(int(time.time()*1000))')
+    pids=()
+    for _ in $(seq 1 "$n"); do echo "$BENCH_BODY" | curl -s -m 300 -X POST -H "Content-Type: application/json" -d @- "$BASE/v1/completions" > /dev/null & pids+=($!); done
+    wait "${pids[@]}"
+    end=$(python3 -c 'import time;print(int(time.time()*1000))')
+    ms=$(( end - start ))
+    echo $(( n * 256 * 1000 / ms ))
+}
+echo "$BENCH_BODY" | curl -s -m 300 -X POST -H "Content-Type: application/json" -d @- "$BASE/v1/completions" > /dev/null
+BENCH_ONE=$(bench_round 1)
+BENCH_THREE=$(bench_round 3)
+# tok/s assumes each stream emits its 256 tokens (an EOS stop undercounts); compare with a 5% margin.
+if [ -z "$BENCH_ONE" ] || [ -z "$BENCH_THREE" ]; then
+    echo -e "${RED}FAIL${NC} aggregate arm produced no tok/s measurement"
+    conc_cleanup; exit 1
+elif awk -v a="$BENCH_ONE" -v b="$BENCH_THREE" 'BEGIN{exit !(a+0 > 0 && b+0 > a*1.05)}'; then
+    echo -e "${GREEN}PASS${NC} aggregate N=3 (${BENCH_THREE} tok/s) beats N=1 (${BENCH_ONE} tok/s) by the 5% margin"
+else
+    echo -e "${RED}FAIL${NC} aggregate N=3 (${BENCH_THREE} tok/s) does not beat N=1 (${BENCH_ONE} tok/s) by the 5% margin"
+    conc_cleanup; exit 1
+fi
+fi
+
 rm -f "$RAW_SERIAL"
 
 # Observability: the verdict a user reads without the log. /props and
