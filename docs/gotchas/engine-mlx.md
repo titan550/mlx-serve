@@ -1978,3 +1978,12 @@ whether 128 columns could split four ways into whole groups of 64. That failed a
 collectives. A pair hid the bug because its 256 columns still divide by twice the group width.
 Use the validated shard size when binding the leader. Guard: `dist N-rank: Qwen4 stays in lockstep after the host
 applies its expert shard` (groups of two, four and eight, before and after sharding).
+
+## A grouped prefill row's capture targets are armed before the joint forward
+
+A batched decision prefill set `capture_final_all` only in `runPrefill`, after the group's joint forward had
+already run. `Row.take` filled `capture_hidden`/`capture_hidden_all` but not the final capture, so
+`decisionCapture` returned null and every merged batch fell back to serial prefills. Arm every capture target
+(`capture_hidden`, `capture_hidden_all`, `capture_final_all`) on the slot before the group forward, and let
+`Row.take` hand the span captures to the caller's own targets. Guard: `appendOrSet` tests; the N=3 batched-prefill
+arm asserts the group engages and the server stays healthy (spec off there, so it does not exercise a spec tail).

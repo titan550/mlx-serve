@@ -18,7 +18,7 @@
   {"method":"POST","path":"/api/embed","description":"Embeddings, current shape (input string or array)"},
   {"method":"POST","path":"/api/embeddings","description":"Embeddings, legacy shape (prompt)"},
   {"method":"POST","path":"/v1/embeddings","description":"Vector embeddings (encoder-only models)"},
-  {"method":"POST","path":"/v1/decisions","description":"d1 and Clef typed decisions · choice / score / noul questions over a JSON state"},
+  {"method":"POST","path":"/v1/decisions","description":"typed decisions · choice / score / noul questions over a JSON state"},
   {"method":"POST","path":"/v1/systemone","description":"Alias for /v1/decisions"},
   {"method":"POST","path":"/tokenize","description":"Tokenize a string"},
   {"method":"POST","path":"/detokenize","description":"Detokenize an id sequence"},
