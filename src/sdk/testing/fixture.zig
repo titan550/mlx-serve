@@ -10,6 +10,15 @@ const PackDir = common.PackDir;
 
 pub const File = struct { name: []const u8, bytes: []const u8 };
 
+/// Read a test fixture file into an owned buffer (4 MiB cap).
+pub fn readFile(io: std.Io, path: []const u8) ![]u8 {
+    const f = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer f.close(io);
+    var buffer: [4096]u8 = undefined;
+    var reader = f.reader(io, &buffer);
+    return reader.interface.allocRemaining(std.testing.allocator, .limited(4 * 1024 * 1024));
+}
+
 /// A plugin's tiny pack: its files (a model's `config.json` among them), plus a media job's body or a quant block.
 pub const Fixture = struct {
     files: []const File,

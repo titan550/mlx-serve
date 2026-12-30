@@ -64,6 +64,14 @@ pub fn verifyRowsJoined(
 ) !?[]mlx.mlx_array {
     // The joined projections read affine rows; an outside plugin's linears run per row.
     if (self.outside != null) return null;
+    // Joined projections skip per-layer LoRA deltas; an adapter on them falls back to the solo forwards.
+    if (switch (kind) {
+        .attention => self.loraRefFor(@intCast(layer), "q") != null or self.loraRefFor(@intCast(layer), "k") != null or
+            self.loraRefFor(@intCast(layer), "v") != null or self.loraRefFor(@intCast(layer), "o") != null,
+        .gdn => self.loraRefFor(@intCast(layer), "lin_qkv") != null or self.loraRefFor(@intCast(layer), "lin_z") != null or
+            self.loraRefFor(@intCast(layer), "lin_a") != null or self.loraRefFor(@intCast(layer), "lin_b") != null or
+            self.loraRefFor(@intCast(layer), "lin_out") != null,
+    }) return null;
     if (inputs.len < 2 or inputs.len > 8) return null;
     var widths: [MAX_BATCH_ROWS]c_int = undefined;
     var total: c_int = 0;
@@ -145,7 +153,7 @@ pub fn verifyRowsJoined(
             errdefer _ = mlx.mlx_array_free(result[i]);
             try mlx.check(mlx.mlx_slice(&result[i], value, &.{ 0, offset, 0 }, 3, &.{ 1, offset + widths[i], mlx.getShape(value)[2] }, 3, &.{ 1, 1, 1 }, 3, self.s));
         } else result[i] = switch (kind) {
-            .attention => try self.attnProj(flat[i], out_w, out_s, out_b, false, @intCast(layer)),
+            .attention => try self.attnProj(flat[i], out_w, out_s, out_b, false, @intCast(layer), self.loraRefFor(@intCast(layer), "o"), "o"),
             .gdn => try self.qmatmul(flat[i], out_w, out_s, out_b),
         };
         built += 1;
@@ -220,7 +228,7 @@ fn qwen4MergedVerifyPlan(self: *Trunk, token_rows: []const mlx.mlx_array, ctxs: 
     for (token_rows, ctxs) |row, ctx| {
         const sh = mlx.getShape(row);
         if (sh.len != 2 or sh[0] != 1 or sh[1] < 1) return null;
-        if (ctx.mrope_pos != null or ctx.vision_embeddings != null or ctx.capture_layers != null or ctx.capture_stream_all != null) return null;
+        if (ctx.mrope_pos != null or ctx.vision_embeddings != null or ctx.capture_layers != null or ctx.capture_stream_all != null or ctx.ablation != null) return null;
         min_w = @min(min_w, sh[1]);
         max_w = @max(max_w, sh[1]);
     }

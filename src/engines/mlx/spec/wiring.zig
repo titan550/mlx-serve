@@ -14,6 +14,18 @@ const Scheduler = @import("../../../host/gpu_thread/scheduler.zig").Scheduler;
 const Slot = @import("../slot.zig").Slot;
 const Planner = scheduler_mod.Planner;
 
+/// A request adapter on a `lora_per_request` plugin changes the trunk under a shared head; folded launch
+/// aliases (`lora_per_request = false`) keep the loaded trunk and stay groupable.
+pub fn perRequestAdapter(slot: *const Slot) bool {
+    if (slot.ctx.adapter_id == 0) return false;
+    // Explicit base (`adapters: []`) clears the launch head delta: a shared spec group verifies under the
+    // launch head, so it must not join one.
+    if (slot.ctx.adapter_id == @import("../../../sdk/weights/lora.zig").FORCE_BASE_ID) return true;
+    const cfg = slot.model.config orelse return false;
+    const b = cfg.plugin orelse return false;
+    return b.parsed.caps.lora_per_request;
+}
+
 /// What `runPrefill` arms in a slot's Generator init options.
 pub const SpecInitWiring = struct {
     use_mtp: bool,
@@ -135,8 +147,12 @@ pub fn specTickMode(
     if (slot_enable_drafter and gen_has_dflash) return .dflash;
     if (slot_enable_mtp and gen_has_mtp) return .mtp;
     if (slot_enable_drafter and gen_has_drafter) return .drafter;
-    if (slot_enable_pld and gen_pld_enabled) return .pld;
+    if (pldTick(slot_enable_pld, gen_pld_enabled)) return .pld;
     return .regular;
+}
+
+fn pldTick(slot_enable_pld: bool, gen_pld_enabled: bool) bool {
+    return slot_enable_pld and gen_pld_enabled;
 }
 
 /// `specTickMode` for a slot and its generator.
@@ -439,3 +455,4 @@ test "specTickMode: every spec arm requires the GENERATOR's armed state, not the
     try testing.expectEqual(SpecTickMode.dspark, specTickMode(true, true, true, false, true, false, false, true));
     try testing.expectEqual(SpecTickMode.regular, specTickMode(false, false, false, false, true, false, false, false));
 }
+

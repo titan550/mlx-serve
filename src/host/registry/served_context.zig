@@ -382,6 +382,7 @@ test "keyOf: every launch flag and every per-model setting field but keep_reside
         .loopcd = "{}",
         .glp = "{\"path\":\"/v.gguf\"}",
         .config_overrides = "{}",
+        .kv_reuse_stale = true,
         .keep_resident = true,
     };
     inline for (@typeInfo(Settings).@"struct".field_names) |name| {

@@ -5,7 +5,40 @@ const std = @import("std");
 
 /// Every error the host tells apart from an engine call. Anything else arrives as `error.EngineFailed`, its name in
 /// `last` for the message.
+/// The adapter names a plugin may refuse a request with: every one maps to a 400 (a bad spec) or 503
+/// (residency) rather than a generic forward failure.
+pub fn isAdapterError(name: []const u8) bool {
+    inline for ([_][]const u8{
+        "AdapterIdentityUnavailable", "AdapterMixed", "AdapterNotSupported", "BadLoraShape",
+        "EmptyAdapter",        "IncompleteAdapter", "LokrFusedSource",    "UnknownAdapterModule",
+        "BadQuantizedAdapter",
+        "LoraShape",           "LoraUnmatched",     "TooManyAdapters",    "UnknownAdapter",
+        "AdapterStale",
+        "AdapterHeadNotSupported", "KvReuseStaleHybrid", "AblationMixedSeq",
+    }) |n| {
+        if (std.mem.eql(u8, name, n)) return true;
+    }
+    return false;
+}
+
 pub const Known = error{
+    AdapterIdentityUnavailable,
+    AdapterMixed,
+    AdapterNotSupported,
+    BadLoraShape,
+    BadQuantizedAdapter,
+    EmptyAdapter,
+    IncompleteAdapter,
+    LokrFusedSource,
+    UnknownAdapterModule,
+    LoraShape,
+    LoraUnmatched,
+    TooManyAdapters,
+    UnknownAdapter,
+    AdapterStale,
+    AdapterHeadNotSupported,
+    KvReuseStaleHybrid,
+    AblationMixedSeq,
     EmptyPrompt,
     EngineBusy,
     EngineUnsupported,
@@ -71,4 +104,32 @@ test "err_name: a known name comes back as the same error; an unknown one keeps 
     try std.testing.expectEqual(error.MissingVisionWeights, toError("MissingVisionWeights"));
     try std.testing.expectEqualStrings("InvalidQwen4Indexer", last());
     try check(null);
+}
+
+test "err_name: the adapter block Known leads with is exactly what isAdapterError accepts" {
+    const adapter_names = [_][]const u8{
+        "AdapterIdentityUnavailable", "AdapterMixed", "AdapterNotSupported", "BadLoraShape",
+        "BadQuantizedAdapter",         "EmptyAdapter",  "IncompleteAdapter",   "LokrFusedSource",
+        "UnknownAdapterModule",        "LoraShape",     "LoraUnmatched",       "TooManyAdapters",
+        "UnknownAdapter",              "AdapterStale",  "AdapterHeadNotSupported", "KvReuseStaleHybrid",
+        "AblationMixedSeq",
+    };
+    const known = @typeInfo(Known).error_set.error_names.?;
+    // The two lists must agree both ways: a name added to one and not the other silently breaks the 400/503
+    // mapping. `error_names` is sorted, so compare as sets, not positions.
+    var seen: usize = 0;
+    for (known) |k| {
+        var in_list = false;
+        for (adapter_names) |a| if (std.mem.eql(u8, a, k)) {
+            in_list = true;
+            break;
+        };
+        if (in_list) {
+            seen += 1;
+            try std.testing.expect(isAdapterError(k));
+        } else {
+            try std.testing.expect(!isAdapterError(k));
+        }
+    }
+    try std.testing.expectEqual(adapter_names.len, seen);
 }

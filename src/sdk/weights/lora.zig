@@ -46,8 +46,11 @@
 //! FLUX.2 and Krea 2 load one; every other arch refuses it by name.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const mlx = @import("../../mlx/ffi.zig");
 const log = @import("../util/log.zig");
+const os_mutex = @import("../util/os_mutex.zig");
+const env = @import("../../env.zig");
 const rht = @import("../quant/hadamard/rht.zig");
 const row_split = @import("../blocks/dit/row_split.zig");
 
@@ -102,6 +105,8 @@ pub fn parseKey(key: []const u8) ?KeyInfo {
         }
     }
     const suffixes = .{
+        .{ ".lora_A", Role.a },
+        .{ ".lora_B", Role.b },
         .{ ".lora_A.default.weight", Role.a },
         .{ ".lora_A.weight", Role.a },
         .{ ".lora_down.default.weight", Role.a },
@@ -158,7 +163,7 @@ pub const Arch = enum { flux2, krea2, minimax_h3, qwen_image21, inkling2, qwen3_
 /// `none` means the source and target are already 1:1.
 pub const Split = enum { none, third0, third1, third2, half0, half1 };
 
-const AliasRow = struct {
+pub const AliasRow = struct {
     /// mlx-serve's own module key, e.g. "transformer_blocks.{}.attn.to_q"
     /// or "blocks.{}.attn.wq". At most one "{}" block placeholder.
     canonical: []const u8,
@@ -383,25 +388,14 @@ const qwen3_5_table = blk: {
     break :blk rows;
 };
 
-// Qwen 3.8-Flash-Next / Qwen4 (`qwen4_exp`): only the output projection is a target — the launch
-// attach serves an `lm_head` adapter unfused over the affine-quantized head (#1774's adapter is
-// lm_head-only). Trunk projections are not targets: an adapter naming one fails `tableHasCanonical`.
-const qwen4_exp_table = [_]AliasRow{
-    t("lm_head", "lm_head"),                        // self row
-    t("lm_head", "model.lm_head"),                  // Hugging Face transformers
-    t("lm_head", "language_model.lm_head"),         // mlx-vlm text tower
-    t("lm_head", "language_model.model.lm_head"),   // mlx-lm VLM
-    t("lm_head", "model.language_model.lm_head"),   // Hugging Face VLM
-};
-
 // Ling 3.0 (`bailing_hybrid`): mlx-lm's module paths under `layers.{}` (`model.layers.N` in its adapter files).
 // Routed experts and the router are not targets.
 const bailing_hybrid_table = blk: {
     const modules = .{
-        "attention.q_proj",           "attention.k_proj",           "attention.v_proj",         "attention.g_proj",
-        "attention.f_proj",           "attention.b_proj",           "attention.o_proj",         "attention.q_a_proj",
-        "attention.q_b_proj",         "attention.kv_a_proj_with_mqa", "attention.kv_b_proj",    "attention.dense",
-        "mlp.gate_proj",              "mlp.up_proj",                "mlp.down_proj",            "mlp.shared_experts.gate_proj",
+        "attention.q_proj",           "attention.k_proj",             "attention.v_proj",    "attention.g_proj",
+        "attention.f_proj",           "attention.b_proj",             "attention.o_proj",    "attention.q_a_proj",
+        "attention.q_b_proj",         "attention.kv_a_proj_with_mqa", "attention.kv_b_proj", "attention.dense",
+        "mlp.gate_proj",              "mlp.up_proj",                  "mlp.down_proj",       "mlp.shared_experts.gate_proj",
         "mlp.shared_experts.up_proj", "mlp.shared_experts.down_proj",
     };
     const prefixes = .{ "layers.{}.", "model.layers.{}." };
@@ -414,13 +408,42 @@ const bailing_hybrid_table = blk: {
     break :blk rows;
 };
 
-// Gemma 4 (`gemma4`, `gemma4_text`, `gemma4_unified(_text)`): attention, MLP (shared on 26B-A4B) and per-layer PLE projections under `layers.{}`.
-// Routed experts (`experts.switch_glu.*`) and `router.proj` are not targets.
+// Qwen 3.8-Flash-Next / Qwen4 (`qwen4_exp`): attention, linear-attention, shared/routed experts and the
+// output projection (lm_head served unfused at every head site). Trunk modules live under `layers.{}`;
+// lm_head has its own spellings.
+const qwen4_exp_table = blk: {
+    const modules = .{
+        "self_attn.q_proj",         "self_attn.k_proj",            "self_attn.v_proj",          "self_attn.o_proj",
+        "linear_attn.in_proj_qkv",  "linear_attn.in_proj_z",       "linear_attn.out_proj",      "linear_attn.in_proj_a",
+        "linear_attn.in_proj_b",    "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj", "mlp.shared_expert.down_proj",
+        "mlp.experts.gate_up_proj", "mlp.experts.down_proj",
+    };
+    const prefixes = .{ "layers.{}.", "language_model.model.layers.{}.", "model.language_model.layers.{}.", "model.layers.{}." };
+    const lm_head_aliases = [_]AliasRow{
+        t("lm_head", "lm_head"),
+        t("lm_head", "model.lm_head"),
+        t("lm_head", "language_model.lm_head"),
+        t("lm_head", "language_model.model.lm_head"),
+        t("lm_head", "model.language_model.lm_head"),
+    };
+    var rows: [modules.len * prefixes.len + lm_head_aliases.len]AliasRow = undefined;
+    var n = 0;
+    for (modules) |m| for (prefixes) |pfx| {
+        rows[n] = t("layers.{}." ++ m, pfx ++ m);
+        n += 1;
+    };
+    for (lm_head_aliases) |row| {
+        rows[n] = row;
+        n += 1;
+    }
+    break :blk rows;
+};
+
 const gemma4_table = blk: {
     const modules = .{
-        "self_attn.q_proj",     "self_attn.k_proj", "self_attn.v_proj",     "self_attn.o_proj",
-        "mlp.gate_proj",        "mlp.up_proj",      "mlp.down_proj",
-        "per_layer_input_gate", "per_layer_projection",
+        "self_attn.q_proj",     "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
+        "mlp.gate_proj",        "mlp.up_proj",      "mlp.down_proj",    "per_layer_input_gate",
+        "per_layer_projection",
     };
     const prefixes = .{ "layers.{}.", "language_model.model.layers.{}.", "model.language_model.layers.{}.", "model.layers.{}." };
     var rows: [modules.len * prefixes.len]AliasRow = undefined;
@@ -509,10 +532,21 @@ pub fn canonicalize(
     bufs: *[MAX_FANOUT]CanonBuf,
     out: *[MAX_FANOUT]CanonMatch,
 ) []CanonMatch {
+    return canonicalizeRows(module, flat, archTable(arch), bufs, out);
+}
+
+/// Canonicalize against an explicit target table (a plugin's own table, not the compile-time `archTable`).
+pub fn canonicalizeRows(
+    module: []const u8,
+    flat: bool,
+    rows: []const AliasRow,
+    bufs: *[MAX_FANOUT]CanonBuf,
+    out: *[MAX_FANOUT]CanonMatch,
+) []CanonMatch {
     var n: usize = 0;
     var fbuf_alias: [128]u8 = undefined;
 
-    for (archTable(arch)) |row| {
+    for (rows) |row| {
         if (n >= MAX_FANOUT) break;
         // ALIAS only, in both schemes. Every canonical is also listed as its
         // own alias (the self rows, invariant-tested), so a file already
@@ -535,7 +569,7 @@ pub fn canonicalize(
         // only rescues a name NOTHING recognized, so the real ones keep matching as themselves.
         if (std.mem.endsWith(u8, module, ".linear")) {
             const bare = module[0 .. module.len - ".linear".len];
-            for (archTable(arch)) |row| {
+            for (rows) |row| {
                 if (n >= MAX_FANOUT) break;
                 const block = if (flat) blk: {
                     const fa = flattenInto(&fbuf_alias, row.alias);
@@ -835,6 +869,76 @@ pub fn deltaSum(x: mlx.mlx_array, refs: []const Ref, s: mlx.mlx_stream) !mlx.mlx
     return total;
 }
 
+/// A merged weight's requantized triple: the base plus one adapter's delta, on the base's quant grid.
+pub const Merged = struct { w: mlx.mlx_array, s: mlx.mlx_array, b: mlx.mlx_array };
+
+/// The weight-space delta `scale * btᵀ @ atᵀ` in `[out, in]`; the caller frees it.
+fn mergeDelta(s: mlx.mlx_stream, ref: *const Ref) !mlx.mlx_array {
+    var bt_t = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bt_t);
+    try mlx.check(mlx.mlx_transpose_axes(&bt_t, ref.bt, &[_]c_int{ 1, 0 }, 2, s));
+    var at_t = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(at_t);
+    try mlx.check(mlx.mlx_transpose_axes(&at_t, ref.at, &[_]c_int{ 1, 0 }, 2, s));
+    var delta_arr = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(delta_arr);
+    try mlx.check(mlx.mlx_matmul(&delta_arr, bt_t, at_t, s));
+    // A bf16 scalar keeps the merged array bf16, so quantize returns the base pack's bf16 scales.
+    const scale_f32 = mlx.mlx_array_new_float(ref.scale);
+    defer _ = mlx.mlx_array_free(scale_f32);
+    var scale = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(scale);
+    try mlx.check(mlx.mlx_astype(&scale, scale_f32, .bfloat16, s));
+    var scaled = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(scaled);
+    try mlx.check(mlx.mlx_multiply(&scaled, delta_arr, scale, s));
+    return scaled;
+}
+
+/// A delta whose largest magnitude is zero leaves the base weight unchanged: the merge is a no-op.
+fn zeroDelta(s: mlx.mlx_stream, d: mlx.mlx_array) !bool {
+    var absd = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(absd);
+    try mlx.check(mlx.mlx_abs(&absd, d, s));
+    var mx = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(mx);
+    try mlx.check(mlx.mlx_max(&mx, absd, false, s));
+    try mlx.check(mlx.mlx_array_eval(mx));
+    return mlx.mlx_array_data_float32(mx).?[0] == 0;
+}
+
+/// Requantize a merged matrix on the base's grid.
+fn quantizeTriple(s: mlx.mlx_stream, merged: mlx.mlx_array, bits: u32, group_size: u32, mode: []const u8) !Merged {
+    var vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(vec);
+    try mlx.check(mlx.mlx_quantize(&vec, merged, .some(@intCast(group_size)), .some(@intCast(bits)), mode, .{ .ctx = null }, s));
+    var qw = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(qw);
+    var qs = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(qs);
+    var qb = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(qb);
+    try mlx.check(mlx.mlx_vector_array_get(&qw, vec, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&qs, vec, 1));
+    try mlx.check(mlx.mlx_vector_array_get(&qb, vec, 2));
+    return .{ .w = qw, .s = qs, .b = qb };
+}
+
+/// Merge a base weight and one adapter's delta into requantized copies on the base's grid: one dequantize, one delta,
+/// one requantize. Null when the delta is zero (the base weight is already the merged one).
+pub fn merge(s: mlx.mlx_stream, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, bits: u32, group_size: u32, mode: []const u8, ref: *const Ref) !?Merged {
+    var dq = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(dq);
+    try mlx.check(mlx.mlx_dequantize(&dq, w, sc, bi, .some(@intCast(group_size)), .some(@intCast(bits)), mode, .{ .ctx = null }, .{ .value = .bfloat16, .has_value = true }, s));
+    const delta_arr = try mergeDelta(s, ref);
+    defer _ = mlx.mlx_array_free(delta_arr);
+    if (try zeroDelta(s, delta_arr)) return null;
+    var merged = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(merged);
+    try mlx.check(mlx.mlx_add(&merged, dq, delta_arr, s));
+    return try quantizeTriple(s, merged, bits, group_size, mode);
+}
+
 /// Max simultaneously-attached LoRA adapters per engine. Bounds the
 /// per-linear `Ref` array in the image/video backends and the request-body
 /// `lora_paths`/`lora_scales` arrays in gen.zig. mflux has no hard cap;
@@ -882,6 +986,7 @@ pub const Entry = struct {
     at: mlx.mlx_array, // [in, r] bf16
     bt: mlx.mlx_array, // [r, out] bf16; null for a LoKr whose W2 is whole
     scale: f32, // the file's own alpha ratio, or the net scaling `loadPeft` stamps on a text adapter
+    has_alpha: bool = false, // the module carried its own `.alpha` tensor (a PEFT config scale must not overwrite it)
     kron: mlx.mlx_array = .{ .ctx = null }, // a LoKr's W1ᵀ (`Ref.kron`)
 
     fn deinit(e: *Entry, a: std.mem.Allocator) void {
@@ -987,6 +1092,8 @@ pub const Stack = struct {
     }
 };
 
+const QuantSide = enum { none, scales, biases };
+
 const Partial = struct {
     a: mlx.mlx_array = .{ .ctx = null },
     b: mlx.mlx_array = .{ .ctx = null },
@@ -994,6 +1101,10 @@ const Partial = struct {
     w1_a: mlx.mlx_array = .{ .ctx = null },
     w1_b: mlx.mlx_array = .{ .ctx = null },
     w2: mlx.mlx_array = .{ .ctx = null },
+    a_scales: mlx.mlx_array = .{ .ctx = null },
+    a_biases: mlx.mlx_array = .{ .ctx = null },
+    b_scales: mlx.mlx_array = .{ .ctx = null },
+    b_biases: mlx.mlx_array = .{ .ctx = null },
     alpha: ?f32 = null,
     flat: bool = false,
     mlx_lm: bool = false,
@@ -1013,8 +1124,16 @@ const Partial = struct {
         };
     }
 
+    fn quantSlot(p: *Partial, role: Role, side: QuantSide) ?*mlx.mlx_array {
+        return switch (role) {
+            .a => if (side == .scales) &p.a_scales else &p.a_biases,
+            .b => if (side == .scales) &p.b_scales else &p.b_biases,
+            else => null,
+        };
+    }
+
     fn deinit(p: *Partial) void {
-        for ([_]mlx.mlx_array{ p.a, p.b, p.w1, p.w1_a, p.w1_b, p.w2 }) |h| if (h.ctx != null) {
+        for ([_]mlx.mlx_array{ p.a, p.b, p.w1, p.w1_a, p.w1_b, p.w2, p.a_scales, p.a_biases, p.b_scales, p.b_biases }) |h| if (h.ctx != null) {
             _ = mlx.mlx_array_free(h);
         };
     }
@@ -1129,6 +1248,14 @@ fn scalarValue(arr: mlx.mlx_array, s: mlx.mlx_stream) ?f32 {
 /// reaches `loadFile` only after minutes of staging, far too late for the
 /// handler's 400 — so its handler calls this up front. ONE rule either way:
 /// a second copy is how the two would drift.
+/// A launch spec may be a weights file OR a directory holding one.
+pub fn validateSpecPath(path: []const u8) !void {
+    if (path.len == 0 or !std.fs.path.isAbsolute(path)) return error.BadLoraPath;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch return error.BadLoraPath;
+    if (st.kind != .file and st.kind != .directory) return error.BadLoraPath;
+}
+
 pub fn validatePath(path: []const u8) !void {
     if (path.len == 0 or !std.fs.path.isAbsolute(path)) return error.BadLoraPath;
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -1140,7 +1267,55 @@ pub fn validatePath(path: []const u8) !void {
     f.close(io);
 }
 
+/// The MLX affine companions of a packed 8-bit adapter tensor: `…lora_A.scales` / `…lora_A.biases`
+/// map to their `…lora_A.weight` key; null for any other key.
+fn quantCompanionKey(key: []const u8, buf: []u8) ?struct { key: []const u8, side: QuantSide } {
+    const suffixes = [_]struct { text: []const u8, side: QuantSide }{
+        .{ .text = ".scales", .side = .scales },
+        .{ .text = ".biases", .side = .biases },
+    };
+    for (suffixes) |sf| {
+        if (!std.mem.endsWith(u8, key, sf.text)) continue;
+        const base = key[0 .. key.len - sf.text.len];
+        if (base.len + ".weight".len > buf.len) return null;
+        @memcpy(buf[0..base.len], base);
+        @memcpy(buf[base.len..][0..".weight".len], ".weight");
+        return .{ .key = buf[0 .. base.len + ".weight".len], .side = sf.side };
+    }
+    return null;
+}
+
+/// An adapter tensor as dense values: a packed MLX affine 8-bit weight (`uint32`) with its `scales`/`biases`
+/// companions is dequantized once at load; any other tensor is returned borrowed.
+fn denseAdapterTensor(w: mlx.mlx_array, scales: mlx.mlx_array, biases: mlx.mlx_array, affine8: bool, s: mlx.mlx_stream) !mlx.mlx_array {
+    if (mlx.mlx_array_dtype(w) != .uint32) {
+        if (scales.ctx != null or biases.ctx != null) return error.BadQuantizedAdapter;
+        return w;
+    }
+    // Only affine 8-bit packs carrying the `mlx-affine-8bit` metadata format are served: a 4-bit pack can
+    // share the packed/scales shape ratio of an 8-bit pack and would otherwise mis-dequantize.
+    if (!affine8) return error.BadQuantizedAdapter;
+    if (scales.ctx == null or biases.ctx == null) return error.BadQuantizedAdapter;
+    const wsh = mlx.getShape(w);
+    const ssh = mlx.getShape(scales);
+    if (wsh.len == 0 or wsh.len != ssh.len) return error.BadQuantizedAdapter;
+    const orig: c_int = wsh[wsh.len - 1] * 4; // affine 8-bit: four values per uint32
+    const groups: c_int = ssh[ssh.len - 1];
+    if (orig <= 0 or groups <= 0 or @rem(orig, groups) != 0) return error.BadQuantizedAdapter;
+    const group_size: c_int = @divExact(orig, groups);
+    if (group_size != 32 and group_size != 64 and group_size != 128) return error.BadQuantizedAdapter;
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_dequantize(&out, w, scales, biases, .some(group_size), .some(8), "affine", .{ .ctx = null }, .{ .value = .bfloat16, .has_value = true }, s));
+    try mlx.check(mlx.mlx_array_eval(out));
+    return out;
+}
+
 pub fn loadFile(allocator: std.mem.Allocator, path: []const u8, arch: Arch) !File {
+    return loadFileRows(allocator, path, arch, archTable(arch));
+}
+
+pub fn loadFileRows(allocator: std.mem.Allocator, path: []const u8, arch: Arch, rows: []const AliasRow) !File {
     try validatePath(path);
     const pathz = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(pathz);
@@ -1158,6 +1333,7 @@ pub fn loadFile(allocator: std.mem.Allocator, path: []const u8, arch: Arch) !Fil
         return err;
     };
     const file_scale = fileAlphaScale(allocator, meta_map);
+    const affine8 = if (metaGet(meta_map, "format")) |fmt| std.mem.eql(u8, fmt, "mlx-affine-8bit") else false;
     log.info("[lora] {s}: scale {d:.4}{s}\n", .{
         std.fs.path.basename(path),
         file_scale orelse 1.0,
@@ -1184,9 +1360,20 @@ pub fn loadFile(allocator: std.mem.Allocator, path: []const u8, arch: Arch) !Fil
             _ = mlx.mlx_array_free(value);
             break;
         }
-        const info = parseKey(std.mem.span(key.?)) orelse {
-            _ = mlx.mlx_array_free(value);
-            continue;
+        const key_span = std.mem.span(key.?);
+        var qbuf: [1024]u8 = undefined;
+        var qside: QuantSide = .none;
+        const info = parseKey(key_span) orelse blk: {
+            const qc = quantCompanionKey(key_span, &qbuf) orelse {
+                _ = mlx.mlx_array_free(value);
+                continue;
+            };
+            const base_info = parseKey(qc.key) orelse {
+                _ = mlx.mlx_array_free(value);
+                continue;
+            };
+            qside = qc.side;
+            break :blk base_info;
         };
         const gop = try partials.getOrPut(info.module);
         if (!gop.found_existing) {
@@ -1208,9 +1395,16 @@ pub fn loadFile(allocator: std.mem.Allocator, path: []const u8, arch: Arch) !Fil
                 _ = mlx.mlx_array_free(value);
             },
             else => |role| {
-                const dst = gop.value_ptr.slot(role);
-                if (dst.ctx != null) _ = mlx.mlx_array_free(dst.*);
-                dst.* = value;
+                if (qside == .none) {
+                    const dst = gop.value_ptr.slot(role);
+                    if (dst.ctx != null) _ = mlx.mlx_array_free(dst.*);
+                    dst.* = value;
+                } else if (gop.value_ptr.quantSlot(role, qside)) |dst| {
+                    if (dst.ctx != null) _ = mlx.mlx_array_free(dst.*);
+                    dst.* = value;
+                } else {
+                    _ = mlx.mlx_array_free(value);
+                }
             },
         }
     }
@@ -1237,7 +1431,7 @@ pub fn loadFile(allocator: std.mem.Allocator, path: []const u8, arch: Arch) !Fil
             }
             var canon_bufs: [MAX_FANOUT]CanonBuf = undefined;
             var canon_out: [MAX_FANOUT]CanonMatch = undefined;
-            for (canonicalize(e.key_ptr.*, p.flat, arch, &canon_bufs, &canon_out)) |m| {
+            for (canonicalizeRows(e.key_ptr.*, p.flat, rows, &canon_bufs, &canon_out)) |m| {
                 if (m.split != .none) return error.LokrFusedSource;
                 try entries.ensureUnusedCapacity(allocator, 1);
                 if (p.alpha == null and lokr_dflt == null) lokr_dflt = .{ .peft = try peftLokrScale(allocator, path), .file = file_scale };
@@ -1252,7 +1446,16 @@ pub fn loadFile(allocator: std.mem.Allocator, path: []const u8, arch: Arch) !Fil
             incomplete += 1;
             continue; // incomplete pair
         }
-        const full_rank: c_int = mlx.getShape(p.a)[if (p.mlx_lm) 1 else 0]; // A [r,in] (mlx-lm: [in,r])
+        const dense_a = try denseAdapterTensor(p.a, p.a_scales, p.a_biases, affine8, s);
+        defer if (dense_a.ctx != p.a.ctx) {
+            _ = mlx.mlx_array_free(dense_a);
+        };
+        const dense_b = try denseAdapterTensor(p.b, p.b_scales, p.b_biases, affine8, s);
+        defer if (dense_b.ctx != p.b.ctx) {
+            _ = mlx.mlx_array_free(dense_b);
+        };
+        const ash = mlx.getShape(dense_a);
+        const full_rank: c_int = if (ash.len == 3) ash[1] else ash[if (p.mlx_lm) 1 else 0]; // A [r,in] or [E,r,in] (mlx-lm: [in,r])
         // The down-projection (A) is ALWAYS shared across every target of a
         // fused source tensor: a LoRA trained over a fused QKV linear has
         // ONE A applied identically to q/k/v, with only B's *output* rows
@@ -1273,14 +1476,15 @@ pub fn loadFile(allocator: std.mem.Allocator, path: []const u8, arch: Arch) !Fil
         // targets (to_k/to_v) would silently never get an adapter attached.
         var canon_bufs: [MAX_FANOUT]CanonBuf = undefined;
         var canon_out: [MAX_FANOUT]CanonMatch = undefined;
-        const matches = canonicalize(e.key_ptr.*, p.flat, arch, &canon_bufs, &canon_out);
+        const matches = canonicalizeRows(e.key_ptr.*, p.flat, rows, &canon_bufs, &canon_out);
         for (matches) |m| {
             const piece = splitPiece(m.split);
             // A fused source splits B's PEFT rows; no table splits an mlx-lm key.
             if (p.mlx_lm and piece != null) return error.BadLoraShape;
-            const at = try prep(p.a, !p.mlx_lm, s);
+            // Stacked routed-expert tensors are 3-D in the extraction's gather_mm orientation: no 2-D transpose.
+            const at = try prep(dense_a, !p.mlx_lm and mlx.getShape(dense_a).len == 2, s);
             errdefer _ = mlx.mlx_array_free(at);
-            const bt = if (piece) |pc| try prepTransposedPiece(p.b, pc, s) else try prep(p.b, !p.mlx_lm, s);
+            const bt = if (piece) |pc| try prepTransposedPiece(dense_b, pc, s) else try prep(dense_b, !p.mlx_lm and mlx.getShape(dense_b).len == 2, s);
             errdefer _ = mlx.mlx_array_free(bt);
             // A per-module `.alpha` tensor is MORE SPECIFIC than a file-wide
             // declaration, so it wins; the file's own metadata is the default
@@ -1295,6 +1499,7 @@ pub fn loadFile(allocator: std.mem.Allocator, path: []const u8, arch: Arch) !Fil
                 .at = at,
                 .bt = bt,
                 .scale = scale,
+                .has_alpha = p.alpha != null,
             });
         }
     }
@@ -1552,29 +1757,71 @@ pub fn resolveAdapterWeights(io: std.Io, a: std.mem.Allocator, spec: []const u8)
         return a.dupe(u8, spec);
     }
     if (spec.len == 0 or !std.fs.path.isAbsolute(spec)) return error.BadLoraPath;
-    var dir = std.Io.Dir.openDirAbsolute(io, spec, .{}) catch return error.BadLoraPath;
+    var dir = std.Io.Dir.openDirAbsolute(io, spec, .{ .iterate = true }) catch return error.BadLoraPath;
     defer dir.close(io);
     for ([_][]const u8{ "adapter_model.safetensors", "vllm/adapter_model.safetensors", "adapters.safetensors" }) |name| {
         const f = dir.openFile(io, name, .{}) catch continue;
         f.close(io);
         return std.fmt.allocPrint(a, "{s}/{s}", .{ spec, name });
     }
+    // A directory holding exactly one `.safetensors` file (with its adapter config beside it) is an adapter directory.
+    var it = dir.iterate();
+    var single: ?[]const u8 = null;
+    while (it.next(io) catch return error.AdapterWeightsMissing) |entry| {
+        if (entry.kind == .directory or !std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
+        if (std.mem.eql(u8, entry.name, "direction.safetensors") or std.mem.eql(u8, entry.name, "joint_head.safetensors")) continue;
+        if (single != null) return error.AdapterWeightsMissing;
+        single = entry.name;
+    }
+    if (single) |name| return std.fmt.allocPrint(a, "{s}/{s}", .{ spec, name });
     return error.AdapterWeightsMissing;
 }
 
 /// Read + parse the `adapter_config.json` beside `weights_path`, and derive the adapter's identity:
-/// the config's net scale, and a digest over the config body and the weights file's size (stable for
-/// metadata and cache keys; secrets never enter it).
+/// the config's net scale, and a digest over the config body, the weights file's size and a head/tail sample
+/// (stable for metadata and cache keys; secrets never enter it). Weights-only layouts (no config) are valid: the
+/// manifest/request scale applies, else 1.0, and the digest covers the weights path and size.
+fn weightsSampleHash(io: std.Io, path: []const u8, size: u64) !u64 {
+    const f = std.Io.Dir.openFileAbsolute(io, path, .{}) catch return error.BadLoraPath;
+    defer f.close(io);
+    var rb: [4096]u8 = undefined;
+    var reader = f.reader(io, &rb);
+    var h = std.hash.Wyhash.init(0x7361_6d70_6c65_7768);
+    const head_len: usize = @intCast(@min(size, 4096));
+    if (head_len > 0) {
+        var head: [4096]u8 = undefined;
+        try reader.interface.readSliceAll(head[0..head_len]);
+        h.update(head[0..head_len]);
+    }
+    if (size > 4096) {
+        try reader.seekTo(size - 4096);
+        var tail: [4096]u8 = undefined;
+        try reader.interface.readSliceAll(&tail);
+        h.update(&tail);
+    }
+    return h.final();
+}
+
 pub fn peekAdapterConfig(io: std.Io, a: std.mem.Allocator, weights_path: []const u8) !struct { scale: f32, digest: u64 } {
-    const body = (siblingConfig(io, a, weights_path) catch return error.AdapterConfigMissing) orelse return error.AdapterConfigMissing;
-    defer a.free(body);
-    var cfg = try parseAdapterConfig(a, body);
-    defer cfg.deinit();
     const st = std.Io.Dir.cwd().statFile(io, weights_path, .{}) catch return error.BadLoraPath;
+    const body_opt = siblingConfig(io, a, weights_path) catch return error.AdapterConfigMissing;
+    const sample = weightsSampleHash(io, weights_path, st.size) catch 0;
+    if (body_opt) |body| {
+        defer a.free(body);
+        var cfg = try parseAdapterConfig(a, body);
+        defer cfg.deinit();
+        var h = std.hash.Wyhash.init(0x6c6f_7261_5f63_6667);
+        h.update(body);
+        h.update(&std.mem.toBytes(st.size));
+        h.update(&std.mem.toBytes(sample));
+        return .{ .scale = cfg.scale, .digest = h.final() };
+    }
     var h = std.hash.Wyhash.init(0x6c6f_7261_5f63_6667);
-    h.update(body);
+    h.update("no-config");
+    h.update(weights_path);
     h.update(&std.mem.toBytes(st.size));
-    return .{ .scale = cfg.scale, .digest = h.final() };
+    h.update(&std.mem.toBytes(sample));
+    return .{ .scale = 1.0, .digest = h.final() };
 }
 
 /// One loaded text-model adapter: the parsed file, its config's net scale and identity.
@@ -1599,24 +1846,45 @@ pub fn loadPeft(
     scale_override: ?f32,
     strict: bool,
 ) !LoadedAdapter {
+    return loadPeftRows(io, allocator, spec, arch, archTable(arch), scale_override, strict);
+}
+
+pub fn loadPeftRows(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    spec: []const u8,
+    arch: Arch,
+    rows: []const AliasRow,
+    scale_override: ?f32,
+    strict: bool,
+) !LoadedAdapter {
     const weights = try resolveAdapterWeights(io, allocator, spec);
     defer allocator.free(weights);
     const peeked = try peekAdapterConfig(io, allocator, weights);
-    var file = try loadFile(allocator, weights, arch);
+    var file = try loadFileRows(allocator, weights, arch, rows);
     errdefer file.deinit();
     if (strict) {
         if (file.entries.len == 0) return error.EmptyAdapter;
         if (file.incomplete > 0) return error.IncompleteAdapter;
         for (file.entries) |*e| {
-            if (!tableHasCanonical(e.module, arch)) return error.UnknownAdapterModule;
-            if (mlx.getShape(e.at)[1] != mlx.getShape(e.bt)[0]) return error.BadLoraShape;
+            if (!tableHasCanonicalRows(e.module, rows)) return error.UnknownAdapterModule;
+            const ash = mlx.getShape(e.at);
+            const bsh = mlx.getShape(e.bt);
+            if (ash.len == 3 or bsh.len == 3) {
+                if (std.mem.indexOf(u8, e.module, "mlp.experts.") == null) return error.BadLoraShape;
+                if (ash.len != 3 or bsh.len != 3 or ash[0] != bsh[0] or ash[1] != bsh[2]) return error.BadLoraShape;
+            } else if (ash[1] != bsh[0]) return error.BadLoraShape;
         }
     }
-    // Every entry's net scaling is the config's `alpha / r` (a PEFT file's
-    // entries carry no alpha of their own — the media file-scale default 1.0
-    // would quarter a common alpha-4 rank-8 adapter). The CLI's override
-    // replaces the config's scaling outright.
-    for (file.entries) |*e| e.scale = scale_override orelse peeked.scale;
+    // Every entry without its own `.alpha` tensor takes the config's `alpha / r` (the media file-scale
+    // default 1.0 would quarter a common alpha-4 rank-8 adapter). The CLI's override replaces both.
+    for (file.entries) |*e| {
+        if (scale_override) |ov| {
+            e.scale = ov;
+        } else if (!e.has_alpha) {
+            e.scale = peeked.scale;
+        }
+    }
     return .{
         .file = file,
         .name = try allocator.dupe(u8, std.fs.path.basename(weights)),
@@ -1650,6 +1918,13 @@ pub const LaunchAttach = struct {
         return .{ .ad = try loadPeft(io, std.heap.c_allocator, single.path, arch, single.scale, true), .act = act, .s = s };
     }
 
+    /// `open` an adapter spec (launch `--lora`/`--lora-module` or a request-selected adapter package), whose path may be a file or directory.
+    pub fn openSpec(path: []const u8, scale_override: ?f32, arch: Arch, act: mlx.mlx_dtype, s: mlx.mlx_stream) !LaunchAttach {
+        try validateSpecPath(path);
+        const io = std.Io.Threaded.global_single_threaded.io();
+        return .{ .ad = try loadPeft(io, std.heap.c_allocator, path, arch, scale_override, true), .act = act, .s = s };
+    }
+
     pub fn deinit(a: *LaunchAttach) void {
         std.heap.c_allocator.free(a.ad.name);
         a.ad.file.deinit();
@@ -1663,12 +1938,97 @@ pub const LaunchAttach = struct {
         a.taken += 1;
         const ash = mlx.getShape(e.at);
         const bsh = mlx.getShape(e.bt);
-        if (ash[0] != in or bsh[1] != out) {
+        if (ash.len != 2 or bsh.len != 2 or ash[1] != bsh[0] or ash[0] != in or bsh[1] != out) {
             log.err("[lora] {s}: A {any} / B {any} do not fit the projection [{d} -> {d}]\n", .{ module, ash, bsh, in, out });
             return error.LoraShape;
         }
         if (signs != null) a.rotated += 1;
         return try textRef(e.at, e.bt, signs, block, e.scale, a.act, a.s);
+    }
+
+    /// The ref for `layers.<i>.<name>` as the file stores it (A `[in, r]`, B `[r, out]`), no shape check:
+    /// the generic path a plugin's own attach uses when it does not know the projection's shapes.
+    pub fn refRaw(a: *LaunchAttach, i: usize, name: []const u8, want_in: c_int, want_out: c_int, signs: ?mlx.mlx_array, block: c_int, owned: *std.ArrayList(mlx.mlx_array), allocator: std.mem.Allocator) !?Ref {
+        const module = try std.fmt.bufPrint(&a.nb, "layers.{d}.{s}", .{ i, name });
+        const e = a.ad.file.find(module) orelse return null;
+        // The loader hands a 2-D pair as A `[in, r]` / B `[r, out]`.
+        const ash = mlx.getShape(e.at);
+        const bsh = mlx.getShape(e.bt);
+        if (ash.len != 2 or bsh.len != 2 or ash[1] != bsh[0] or
+            (want_in > 0 and ash[0] != want_in) or (want_out > 0 and bsh[1] != want_out))
+        {
+            log.err("[lora] {s}: A {any} / B {any} do not fit [{d} -> {d}]\n", .{ module, ash, bsh, want_in, want_out });
+            return error.LoraShape;
+        }
+        if (signs != null) a.rotated += 1;
+        const result = try textRef(e.at, e.bt, signs, block, e.scale, a.act, a.s);
+        var local: [2]mlx.mlx_array = .{ .{ .ctx = null }, .{ .ctx = null } };
+        var n: usize = 0;
+        if (result.at.ctx != null) {
+            local[n] = result.at;
+            n += 1;
+        }
+        if (result.bt.ctx != null) {
+            local[n] = result.bt;
+            n += 1;
+        }
+        owned.appendSlice(allocator, local[0..n]) catch |err| {
+            for (local[0..n]) |arr| _ = mlx.mlx_array_free(arr);
+            return err;
+        };
+        a.taken += 1;
+        a.n += 1;
+        return result;
+    }
+
+    /// The ref for a stacked routed-expert projection (`layers.<i>.<name>` stored as `[E, r, in]` / `[E, out, r]`):
+    /// transposed to gather_mm's `[E, in, r]` / `[E, r, out]`, owned by `owned`, checked against `want_in`/`want_out`.
+    /// Null when the adapter names none.
+    pub fn refStacked(a: *LaunchAttach, i: usize, name: []const u8, want_in: c_int, want_out: c_int, num_experts: c_int, owned: *std.ArrayList(mlx.mlx_array), allocator: std.mem.Allocator) !?Ref {
+        const module = try std.fmt.bufPrint(&a.nb, "layers.{d}.{s}", .{ i, name });
+        const e = a.ad.file.find(module) orelse return null;
+        const ash = mlx.getShape(e.at);
+        const bsh = mlx.getShape(e.bt);
+        if (ash.len != 3 or bsh.len != 3 or ash[0] != bsh[0] or ash[1] != bsh[2] or (want_in > 0 and ash[2] != want_in) or (want_out > 0 and bsh[1] != want_out) or (num_experts > 0 and ash[0] != num_experts)) {
+            log.err("[lora] {s}: stacked A {any} / B {any} do not fit [E, r, {d}] / [E, {d}, r]\n", .{ module, ash, bsh, want_in, want_out });
+            return error.LoraShape;
+        }
+        var at_t = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(at_t);
+        try mlx.check(mlx.mlx_transpose_axes(&at_t, e.at, &.{ 0, 2, 1 }, 3, a.s));
+        var bt_t = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(bt_t);
+        try mlx.check(mlx.mlx_transpose_axes(&bt_t, e.bt, &.{ 0, 2, 1 }, 3, a.s));
+        var a_raw = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(a_raw);
+        try mlx.check(mlx.mlx_astype(&a_raw, at_t, a.act, a.s));
+        var a_act = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(a_act);
+        try mlx.check(mlx.mlx_contiguous(&a_act, a_raw, false, a.s));
+        try mlx.check(mlx.mlx_array_eval(a_act));
+        var b32 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(b32);
+        try mlx.check(mlx.mlx_astype(&b32, bt_t, .float32, a.s));
+        // The scale is baked into B in f32 then cast to the activation dtype: the fast kernel path runs at
+        // scale 1.0, and a non-1 scale carries bf16 rounding rather than an f32 post-scale.
+        const sc = mlx.mlx_array_new_float(e.scale);
+        defer _ = mlx.mlx_array_free(sc);
+        var bs = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(bs);
+        try mlx.check(mlx.mlx_multiply(&bs, b32, sc, a.s));
+        var b_raw = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(b_raw);
+        try mlx.check(mlx.mlx_astype(&b_raw, bs, a.act, a.s));
+        var b_act = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(b_act);
+        try mlx.check(mlx.mlx_contiguous(&b_act, b_raw, false, a.s));
+        try mlx.check(mlx.mlx_array_eval(b_act));
+        var local: [2]mlx.mlx_array = .{ a_act, b_act };
+        // The per-handle errdefers free each once; a failed append must not free them twice.
+        try owned.appendSlice(allocator, &local);
+        a.taken += 1;
+        a.n += 1;
+        return .{ .at = a_act, .bt = b_act, .scale = 1.0 };
     }
 
     /// `layers.<i>.<name>` on the `Linear` `l`, when the adapter names it: its ref, set on `l`.
@@ -1734,7 +2094,11 @@ pub fn refOf(l: anytype) ?*const Ref {
 /// Whether `module` is one of `arch`'s canonical names (rendered, not an alias): the strict gate
 /// a text load runs, so a tensor no linear answers to refuses the adapter instead of passing through.
 fn tableHasCanonical(module: []const u8, arch: Arch) bool {
-    for (archTable(arch)) |row| {
+    return tableHasCanonicalRows(module, archTable(arch));
+}
+
+fn tableHasCanonicalRows(module: []const u8, rows: []const AliasRow) bool {
+    for (rows) |row| {
         if (matchTemplate(module, row.canonical) != null) return true;
     }
     return false;
@@ -1838,7 +2202,7 @@ test "foldDense refuses the wrong frame and an adapter from another model, namin
 
 /// `--lora`: the adapter applied to every forward of `--model`. `scale` is the CLI's `:scale`
 /// override only — null reads the adapter config's own net scaling.
-pub const LaunchSingle = struct { path: []const u8, scale: ?f32 = null };
+pub const LaunchSingle = struct { path: []const u8, reference: []const u8 = "", scale: ?f32 = null, scale_override: ?f32 = null, manifest_hash: u64 = 0, fingerprint: AdapterFingerprint = .{}, reload_key: u64 = 0, cache_impact: CacheImpact = .kv };
 
 /// `<path>[:<scale>]`: a CLI adapter spec. The suffix reads as a scale only when it parses as a
 /// float, so a path whose last segment carries a colon still names a file.
@@ -1854,7 +2218,7 @@ pub fn parseSpec(spec: []const u8) !struct { path: []const u8, scale: ?f32 } {
 /// `--lora-module alias=path[:scale]`: one resident base model serves the vanilla id and each alias,
 /// routed by the request's `model` field. `id` (of `alias`) is the per-request adapter identity and
 /// the prefix-cache variant; `digest` is the adapter file's identity (`peekAdapterConfig`).
-pub const LaunchModule = struct { alias: []const u8, path: []const u8, scale: ?f32 = null, id: u64 = 0, digest: u64 = 0 };
+pub const LaunchModule = struct { alias: []const u8, path: []const u8, reference: []const u8 = "", scale: ?f32 = null, scale_override: ?f32 = null, id: u64 = 0, digest: u64 = 0, identity: u64 = 0, manifest_hash: u64 = 0, fingerprint: AdapterFingerprint = .{}, reload_key: u64 = 0, cache_impact: CacheImpact = .kv };
 
 /// Whether a `--lora-module` alias would shadow a real model id (the primary `--model`'s id or a
 /// discovered id): the registry id wins at resolve time, so such an alias can never serve its
@@ -1867,6 +2231,7 @@ pub fn aliasShadows(alias: []const u8, primary: []const u8, discovered: []const 
 
 pub const LaunchView = struct {
     single: ?LaunchSingle = null,
+    single_identity: u64 = 0,
     modules: []const LaunchModule = &.{},
 
     pub fn any(v: LaunchView) bool {
@@ -1878,18 +2243,70 @@ const LaunchState = struct {
     /// The base model dir the launch configures (`--model`); adapters apply to loads of this dir only.
     model_dir: []const u8 = "",
     single: ?LaunchSingle = null,
+    single_identity: u64 = 0,
     modules: [MAX_LORAS]LaunchModule = undefined,
     module_count: usize = 0,
 };
 
+fn launchIdentity(path: []const u8, scale: ?f32, manifest_hash: u64, impact: CacheImpact) u64 {
+    var h = std.hash.Wyhash.init(0x6164_6170_7465_7221);
+    if (!hashAdapterInfo(&h, path, scale, manifest_hash, null, impact == .none, null)) return 0;
+    return nonSentinel(h.final() | 1);
+}
+
 pub const launch_shared = @import("../util/shared.zig").Shared(LaunchState, "lora_launch", .{}, @This());
+
+pub fn manifestHashBytes(bytes: []const u8) u64 {
+    var h = std.hash.Wyhash.init(0x6164_6170_7465_726d);
+    h.update(bytes);
+    const d = h.final();
+    return if (d == 0) 1 else d;
+}
+
+fn adapterFingerprint(path: []const u8, manifest_hash: u64) AdapterFingerprint {
+    var h = std.hash.Wyhash.init(0);
+    var fp: AdapterFingerprint = .{};
+    return if (hashAdapterInfo(&h, path, 1.0, manifest_hash, &fp, false, null)) fp else .{};
+}
+
+/// The file/manifest fingerprint of a resolved lora adapter, for launch-adapter reuse checks.
+pub fn currentAdapterFingerprint(path: []const u8, manifest_hash: u64) AdapterFingerprint {
+    return adapterFingerprint(path, manifest_hash);
+}
+
+/// Hash of the physical adapter container (the directory holding the resolved weights), so a bare-name
+/// directory and an absolute safetensors path to the same adapter compare equal in reload detection.
+fn adapterReloadKey(path: []const u8) u64 {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const a = std.heap.c_allocator;
+    const weights = resolveAdapterWeights(io, a, path) catch return 0;
+    defer a.free(weights);
+    var abs_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const abs_n = std.Io.Dir.cwd().realPathFile(io, weights, &abs_buf) catch return 0;
+    const dir = std.fs.path.dirname(abs_buf[0..abs_n]) orelse return 0;
+    return std.hash.Wyhash.hash(0x7265_6c6f_6164_2121, dir);
+}
 
 /// Startup (main.zig): store the parsed launch. The paths and the module slice are argv-backed and
 /// process-lifetime; nothing here is freed.
 pub fn setLaunch(model_dir: []const u8, single: ?LaunchSingle, modules: []const LaunchModule) void {
     const st = launch_shared.get();
     st.* = .{ .model_dir = model_dir, .single = single, .module_count = @min(modules.len, MAX_LORAS) };
+    if (single) |s| {
+        var marked = s;
+        marked.cache_impact = adapterCacheImpact(s.path);
+        if (marked.fingerprint.digest == 0 and marked.fingerprint.mtime == 0) marked.fingerprint = adapterFingerprint(s.path, s.manifest_hash);
+        if (marked.reload_key == 0) marked.reload_key = adapterReloadKey(s.path);
+        st.single = marked;
+        st.single_identity = launchIdentity(s.path, s.scale, s.manifest_hash, marked.cache_impact);
+    }
     @memcpy(st.modules[0..st.module_count], modules[0..st.module_count]);
+    for (st.modules[0..st.module_count]) |*m| {
+        m.cache_impact = adapterCacheImpact(m.path);
+        if (m.fingerprint.digest == 0 and m.fingerprint.mtime == 0) m.fingerprint = adapterFingerprint(m.path, m.manifest_hash);
+        if (m.reload_key == 0) m.reload_key = adapterReloadKey(m.path);
+        m.identity = launchIdentity(m.path, m.scale, m.manifest_hash, m.cache_impact);
+    }
 }
 
 /// What the launch configured for a load of `model_dir` (a plugin's `load`, the engine's cache
@@ -1898,7 +2315,7 @@ pub fn setLaunch(model_dir: []const u8, single: ?LaunchSingle, modules: []const 
 pub fn launchFor(model_dir: []const u8) LaunchView {
     const st = launch_shared.get();
     if (st.model_dir.len == 0 or !dirMatches(st.model_dir, model_dir)) return .{};
-    return .{ .single = st.single, .modules = st.modules[0..st.module_count] };
+    return .{ .single = st.single, .single_identity = st.single_identity, .modules = st.modules[0..st.module_count] };
 }
 
 /// `propsFor` matches the same way `launchFor` does.
@@ -1919,6 +2336,19 @@ pub fn dirMatches(stored: []const u8, asked: []const u8) bool {
     const s = cwd.realPathFile(io, stored, &sb) catch return false;
     const a = cwd.realPathFile(io, asked, &ab) catch return false;
     return std.mem.eql(u8, sb[0..s], ab[0..a]);
+}
+
+/// The launch `--lora` adapter's request id (0 when the launch names none for `model_dir`): what a
+/// request's `adapter_id` carries to use the launch adapter on a `lora_per_request` plugin; 0 keeps the
+/// base trunk. Derived from the spec (path + CLI scale); the cache variant adds the adapter's digest.
+pub fn launchAdapterId(model_dir: []const u8) u64 {
+    const v = launchFor(model_dir);
+    _ = v.single orelse return 0;
+    // The id carries the adapter's digest+mtime, so a retrained launch adapter gets a new id and KV variant.
+    if (v.single_identity != 0) return v.single_identity;
+    // A degraded identity cannot key a KV variant safely (a retrained adapter at the same path would share
+    // entries), and `launchNamespace` already refuses to rename the tier for it: name the base trunk instead.
+    return 0;
 }
 
 /// The adapter id a request's `model` field selects (`--lora-module` alias), 0 when it names none.
@@ -1980,27 +2410,750 @@ pub fn launchNamespace(buf: []u8, model_dir: []const u8) ?[]const u8 {
     if (st.module_count == 0 and st.single == null) return null;
     if (!dirMatches(st.model_dir, model_dir)) return null;
     var h = std.hash.Wyhash.init(0x6c6f_7261_6e73);
-    if (st.single) |s| hashAdapter(&h, s.path, s.scale);
+    var degraded = false;
+    if (st.single) |s| {
+        h.update("single");
+        if (!hashAdapterWithImpact(&h, s.path, s.scale, s.manifest_hash, s.cache_impact)) degraded = true;
+    }
     for (st.modules[0..st.module_count]) |m| {
         h.update(m.alias);
-        hashAdapter(&h, m.path, m.scale);
+        if (!hashAdapterWithImpact(&h, m.path, m.scale, m.manifest_hash, m.cache_impact)) degraded = true;
     }
-    return std.fmt.bufPrint(buf, "lora-launch-{x:0>16}", .{h.final()}) catch null;
+    // A degraded identity cannot key a tier safely: leave the launch namespace unset (the load fails at
+    // attach) instead of renaming it and orphaning the previous tier's entries.
+    if (degraded) {
+        log.err("[lora] launch namespace degraded: adapter identity unreadable\n", .{});
+        return null;
+    }
+    const v = h.final();
+    return std.fmt.bufPrint(buf, "lora-launch-{x:0>16}", .{v}) catch null;
 }
 
-/// An adapter's cache identity: its spec, the CLI scale, the config digest and the weights file's mtime, so a
-/// rescaled or retrained adapter at the same path never reads another's K/V. An unreadable one fails its load.
-fn hashAdapter(h: *std.hash.Wyhash, path: []const u8, scale: ?f32) void {
-    h.update(path);
-    h.update(&std.mem.toBytes(scale orelse 0));
+/// An adapter's cache identity: its spec, the effective scale, its manifest hash, the config digest and the
+/// weights file's mtime, so a rescaled, retrained or re-configured adapter at the same path never reads another's
+/// K/V. An unreadable one fails its load.
+pub fn hashAdapter(h: *std.hash.Wyhash, path: []const u8, scale: ?f32) bool {
+    return hashAdapterWithManifest(h, path, scale, 0);
+}
+
+/// File/manifest identity of an adapter, excluding the request scale: a reload changes this, a scale
+/// override does not.
+pub const AdapterFingerprint = struct {
+    digest: u64 = 0,
+    mtime: i128 = 0,
+    manifest_hash: u64 = 0,
+
+    pub fn eql(a: AdapterFingerprint, b: AdapterFingerprint) bool {
+        return a.digest == b.digest and a.mtime == b.mtime and a.manifest_hash == b.manifest_hash;
+    }
+};
+
+fn hashAdapterInfo(h: *std.hash.Wyhash, path: []const u8, scale: ?f32, manifest_hash: u64, fp: ?*AdapterFingerprint, kv_neutral: bool, eff_out: ?*f32) bool {
     const io = std.Io.Threaded.global_single_threaded.io();
     const a = std.heap.c_allocator;
-    const weights = resolveAdapterWeights(io, a, path) catch return;
+    const weights = resolveAdapterWeights(io, a, path) catch {
+        log.err("[lora] adapter identity: cannot resolve the weights at {s}\n", .{path});
+        return false;
+    };
     defer a.free(weights);
-    const peeked = peekAdapterConfig(io, a, weights) catch return;
-    const st = std.Io.Dir.cwd().statFile(io, weights, .{}) catch return;
+    const peeked = peekAdapterConfig(io, a, weights) catch {
+        log.err("[lora] adapter identity: cannot read the config beside {s}\n", .{weights});
+        return false;
+    };
+    const st = std.Io.Dir.cwd().statFile(io, weights, .{}) catch {
+        log.err("[lora] adapter identity: cannot stat {s}\n", .{weights});
+        return false;
+    };
+    const effective_scale = scale orelse peeked.scale;
+    if (eff_out) |o| o.* = effective_scale;
+    if (fp) |f| f.* = .{ .digest = peeked.digest, .mtime = st.mtime.nanoseconds, .manifest_hash = manifest_hash };
+    // Identity hashes the effective scale only for KV-affecting lora adapters; a KV-neutral adapter's
+    // identity is its weights/manifest hash (its cache namespace stays base); the registry id/loaded set
+    // still folds the effective scale so a different head delta is loaded for a different override.
+    h.update(path);
+    if (!kv_neutral) h.update(&std.mem.toBytes(effective_scale));
+    h.update(&std.mem.toBytes(manifest_hash));
     h.update(&std.mem.toBytes(peeked.digest));
     h.update(&std.mem.toBytes(st.mtime.nanoseconds));
+    return true;
+}
+
+pub fn hashAdapterWithManifest(h: *std.hash.Wyhash, path: []const u8, scale: ?f32, manifest_hash: u64) bool {
+    return hashAdapterInfo(h, path, scale, manifest_hash, null, false, null);
+}
+
+pub fn hashAdapterWithImpact(h: *std.hash.Wyhash, path: []const u8, scale: ?f32, manifest_hash: u64, impact: CacheImpact) bool {
+    return hashAdapterInfo(h, path, scale, manifest_hash, null, impact == .none, null);
+}
+
+/// Internal request sentinel for an explicit base (`adapters: []`): base trunk and base head, never the launch lm_head default.
+pub const FORCE_BASE_ID: u64 = std.math.maxInt(u64);
+
+/// An adapter id never lands on the sentinel (hashed ids are `hash | 1`, which can be odd-max).
+fn nonSentinel(v: u64) u64 {
+    return if (v == FORCE_BASE_ID) v - 2 else v;
+}
+
+pub const RuntimeAdapter = struct {
+    id: u64 = 0,
+    identity: u64 = 0,
+    path: []u8 = &.{},
+    /// Logical reference (bare name or absolute path as written) used by reload detection.
+    reference: []u8 = &.{},
+    fingerprint: AdapterFingerprint = .{},
+    manifest_hash: u64 = 0,
+    reload_key: u64 = 0,
+    scale: ?f32 = null,
+    last_use: u64 = 0,
+    pins: u32 = 0,
+    /// Requests registered but not yet pinned by their slots: never evicted while this is nonzero.
+    registered: u32 = 0,
+    /// The adapter's cache impact, computed from its weights header: `.none` (no trunk target) may share the base
+    /// namespace, `.state` touches recurrent state, `.kv` touches cached K/V.
+    cache_impact: CacheImpact = .kv,
+};
+
+/// What an adapter's targets do to cached state.
+pub const CacheImpact = enum { kv, state, none };
+
+pub const RuntimeView = struct { path: []const u8, scale: ?f32 };
+
+/// The slot to replace: the oldest entry past the registration grace window; when a burst leaves none past
+/// grace, the oldest unpinned entry. Null when every entry is pinned.
+fn pickEvictionSlot(entries: []const RuntimeAdapter, clock: u64) ?usize {
+    const grace: u64 = 4096;
+    var slot: ?usize = null;
+    var oldest: u64 = std.math.maxInt(u64);
+    for (entries, 0..) |e, i| {
+        if (e.pins != 0 or e.registered != 0 or e.last_use +| grace > clock) continue;
+        if (slot == null or e.last_use < oldest) {
+            slot = i;
+            oldest = e.last_use;
+        }
+    }
+    if (slot != null) return slot;
+    for (entries, 0..) |e, i| {
+        if (e.pins != 0 or e.registered != 0) continue;
+        if (slot == null or e.last_use < oldest) {
+            slot = i;
+            oldest = e.last_use;
+        }
+    }
+    return slot;
+}
+
+pub const MAX_RUNTIME_ADAPTERS: usize = 128;
+
+const RuntimeState = struct {
+    count: usize = 0,
+    clock: u64 = 0,
+    lock: std.atomic.Value(bool) = .init(false),
+    entries: [MAX_RUNTIME_ADAPTERS]RuntimeAdapter = @splat(.{}),
+};
+
+/// Request-level adapters registered at runtime (`registerRuntimeAdapter`), shared by the host and every image.
+pub const runtime_shared = @import("../util/shared.zig").Shared(RuntimeState, "lora_runtime", .{}, @This());
+
+fn runtimeLock(st: *RuntimeState) void {
+    while (st.lock.swap(true, .acquire)) std.atomic.spinLoopHint();
+}
+
+fn runtimeUnlock(st: *RuntimeState) void {
+    st.lock.store(false, .release);
+}
+
+/// Register a request-level adapter path (+ optional scale) and return its request id (nonzero). The id encodes
+/// the adapter identity (config digest + weights mtime): equal specs share one id; a rescaled or retrained
+/// adapter never reuses another's id or KV cache variant.
+pub fn registerRuntimeAdapter(path: []const u8, scale: ?f32, manifest_hash: u64, reference: []const u8) !u64 {
+    try validateSpecPath(path);
+    // Classify once at registration: the slot must not read the adapter file on every request.
+    const impact = blk: {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const a = std.heap.c_allocator;
+        const weights = resolveAdapterWeights(io, a, path) catch break :blk .kv;
+        defer a.free(weights);
+        var abs_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const abs_n = std.Io.Dir.cwd().realPathFile(io, weights, &abs_buf) catch break :blk .kv;
+        break :blk computeCacheImpact(io, a, abs_buf[0..abs_n]) orelse .kv;
+    };
+    var h = std.hash.Wyhash.init(0x6164_6170_7465_7221);
+    var fingerprint: AdapterFingerprint = .{};
+    var effective_scale: f32 = 1.0;
+    if (!hashAdapterInfo(&h, path, scale, manifest_hash, &fingerprint, impact == .none, &effective_scale)) return error.AdapterIdentityUnavailable;
+    const reload_key = adapterReloadKey(path);
+    const identity = h.final();
+    var ih = std.hash.Wyhash.init(0x7275_6e74_696d_6521);
+    ih.update(path);
+    // Loaded sets include the effective scale even when a KV-neutral identity omits it.
+    ih.update(&std.mem.toBytes(effective_scale));
+    ih.update(&std.mem.toBytes(identity));
+    // A Wyhash collision between two adapters would share an id and thus a KV namespace: accepted (64-bit,
+    // with the identity digest+mtime folded in), and not detectable without keeping every id's spec.
+    const id = nonSentinel(ih.final() | 1);
+    const st = runtime_shared.get();
+    runtimeLock(st);
+    defer runtimeUnlock(st);
+    st.clock +%= 1;
+    const now = st.clock;
+    for (st.entries[0..st.count]) |*e| if (e.id == id) {
+        e.last_use = now;
+        e.registered += 1;
+        return id;
+    };
+    var slot: usize = st.count;
+    var evicting = false;
+    if (st.count >= MAX_RUNTIME_ADAPTERS) {
+        slot = pickEvictionSlot(st.entries[0..st.count], st.clock) orelse return error.TooManyAdapters;
+        evicting = true;
+    }
+    // Dupe before counting or freeing the victim: an OOM must leave the registry intact, never a counted empty slot.
+    const path_copy = std.heap.c_allocator.dupe(u8, path) catch return error.OutOfMemory;
+    const reference_copy = std.heap.c_allocator.dupe(u8, reference) catch {
+        std.heap.c_allocator.free(path_copy);
+        return error.OutOfMemory;
+    };
+    if (!evicting) st.count += 1;
+    if (evicting) {
+        std.heap.c_allocator.free(st.entries[slot].path);
+        std.heap.c_allocator.free(st.entries[slot].reference);
+        evictAdapterEpoch(st.entries[slot].id);
+    }
+    st.entries[slot] = .{ .id = id, .identity = identity, .path = path_copy, .reference = reference_copy, .fingerprint = fingerprint, .manifest_hash = manifest_hash, .reload_key = reload_key, .scale = scale, .last_use = now, .registered = 1, .cache_impact = impact };
+    // A changed manifest/weights on the same physical adapter (or the same logical reference resolving
+    // elsewhere) is a reload: the old identities' shared-namespace entries must not survive. A scale-only
+    // change keeps its fingerprint and does not bump. One edit bumps/logs the base epoch at most once.
+    var reload_ids: [MAX_RUNTIME_ADAPTERS + 64]u64 = undefined;
+    var reload_n: usize = 0;
+    for (st.entries[0..st.count]) |e| {
+        if (e.id == id) continue;
+        const same_ref = e.reference.len > 0 and std.mem.eql(u8, e.reference, reference);
+        const same_key = reload_key != 0 and e.reload_key == reload_key;
+        const same_path = std.mem.eql(u8, e.path, path);
+        const same_target = same_key or same_path;
+        if (!same_ref and !same_target) continue;
+        if (!same_target or !e.fingerprint.eql(fingerprint) or e.manifest_hash != manifest_hash) {
+            reload_ids[reload_n] = e.id;
+            reload_n += 1;
+        }
+    }
+    const launch_st = launch_shared.get();
+    if (launch_st.single) |s| {
+        if (launch_st.single_identity != 0 and launch_st.single_identity != id) {
+            const same_target = (reload_key != 0 and s.reload_key == reload_key) or std.mem.eql(u8, s.path, path);
+            const same_ref = s.reference.len > 0 and std.mem.eql(u8, s.reference, reference);
+            if ((same_target and (!s.fingerprint.eql(fingerprint) or s.manifest_hash != manifest_hash)) or (same_ref and !same_target)) {
+                reload_ids[reload_n] = launch_st.single_identity;
+                reload_n += 1;
+            }
+        }
+    }
+    for (launch_st.modules[0..launch_st.module_count]) |m| {
+        if (m.id != 0 and m.id != id) {
+            const same_target = (reload_key != 0 and m.reload_key == reload_key) or std.mem.eql(u8, m.path, path);
+            const same_ref = m.reference.len > 0 and std.mem.eql(u8, m.reference, reference);
+            if ((same_target and (!m.fingerprint.eql(fingerprint) or m.manifest_hash != manifest_hash)) or (same_ref and !same_target)) {
+                reload_ids[reload_n] = m.id;
+                reload_n += 1;
+            }
+        }
+    }
+    bumpSharedEpochOnReloadMany(reload_ids[0..reload_n]);
+    return id;
+}
+
+/// The adapter's expert-target classification, cached by resolved path and weights mtime: the load path
+/// asks repeatedly, and each ask would otherwise read the safetensors header again.
+const ExpertEntry = struct {
+    path: [std.fs.max_path_bytes]u8 = undefined,
+    len: usize = 0,
+    mtime: i128 = 0,
+    size: u64 = 0,
+    value: bool = false,
+};
+
+const ExpertCacheState = struct {
+    mutex: os_mutex.Mutex = .{},
+    /// The ring cursor: the next slot a new registration lands in.
+    next: usize = 0,
+    entries: [8]ExpertEntry = .{ .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{} },
+    count: usize = 0,
+    /// Header reads performed; production never increments it (test-only counter).
+    test_reads: usize = 0,
+};
+
+pub const expert_cache = @import("../util/shared.zig").Shared(ExpertCacheState, "lora_expert_cache", .{}, @This());
+
+fn computeExpertTargets(io: std.Io, a: std.mem.Allocator, abs: []const u8) ?bool {
+    const f = std.Io.Dir.openFileAbsolute(io, abs, .{}) catch return null;
+    defer f.close(io);
+    var lenbuf: [8]u8 = undefined;
+    var rb: [4096]u8 = undefined;
+    var reader = f.reader(io, &rb);
+    reader.interface.readSliceAll(&lenbuf) catch return null;
+    const hlen = std.mem.readInt(u64, lenbuf[0..8], .little);
+    if (hlen == 0 or hlen > (16 << 20)) return null;
+    const header = a.alloc(u8, @intCast(hlen)) catch return null;
+    defer a.free(header);
+    reader.interface.readSliceAll(header) catch return null;
+    const parsed = std.json.parseFromSlice(std.json.Value, a, header, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    for (parsed.value.object.keys()) |k| if (std.mem.indexOf(u8, k, "experts.") != null or
+        std.mem.indexOf(u8, k, ".experts") != null) return true;
+    return false;
+}
+
+/// What an adapter's tensor names do to cached state. A name we cannot classify is `.kv`: the safe,
+/// conservative answer. Only a head/no-trunk adapter leaves cached K/V untouched.
+fn computeCacheImpact(io: std.Io, a: std.mem.Allocator, abs: []const u8) ?CacheImpact {
+    const f = std.Io.Dir.openFileAbsolute(io, abs, .{}) catch return null;
+    defer f.close(io);
+    var lenbuf: [8]u8 = undefined;
+    var rb: [4096]u8 = undefined;
+    var reader = f.reader(io, &rb);
+    reader.interface.readSliceAll(&lenbuf) catch return null;
+    const hlen = std.mem.readInt(u64, lenbuf[0..8], .little);
+    if (hlen == 0 or hlen > (16 << 20)) return null;
+    const header = a.alloc(u8, @intCast(hlen)) catch return null;
+    defer a.free(header);
+    reader.interface.readSliceAll(header) catch return null;
+    const parsed = std.json.parseFromSlice(std.json.Value, a, header, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    var saw_head = false;
+    var saw_other = false;
+    for (parsed.value.object.keys()) |k| {
+        // MLX writes `__metadata__` into every safetensors header; it is not a tensor name.
+        if (std.mem.eql(u8, k, "__metadata__")) continue;
+        if (std.mem.indexOf(u8, k, "linear_attn.") != null) return .state;
+        if (std.mem.indexOf(u8, k, "lm_head") != null) saw_head = true else saw_other = true;
+    }
+    // Only a head-only adapter leaves cached K/V untouched. An unknown tensor is KV-affecting.
+    return if (saw_head and !saw_other) .none else .kv;
+}
+
+/// Whether the adapter's safetensors header names routed-expert tensors: a stacked attach holds transposed
+/// copies plus an f32 transient, while an attention-only attach holds one transposed copy. Null when the
+/// header cannot be read; the caller bills the conservative expert count.
+pub fn adapterHasExpertTargets(path: []const u8) ?bool {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const a = std.heap.c_allocator;
+    const weights = resolveAdapterWeights(io, a, path) catch return null;
+    defer a.free(weights);
+    // A sharded adapter keeps expert tensors in a later shard: treat it as unreadable, so the caller
+    // bills the conservative expert count.
+    const base_name = std.fs.path.basename(weights);
+    if (base_name.len == 0) return null;
+    if (std.mem.indexOf(u8, base_name, "-of-") != null) return null;
+    var abs_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const abs_n = std.Io.Dir.cwd().realPathFile(io, weights, &abs_buf) catch return null;
+    const abs = abs_buf[0..abs_n];
+    const file = std.Io.Dir.cwd().statFile(io, abs, .{}) catch return null;
+    const mtime = file.mtime.nanoseconds;
+    const size = file.size;
+    const st = expert_cache.get();
+    st.mutex.lock();
+    var hit: ?bool = null;
+    for (st.entries[0..st.count]) |e| {
+        if (e.len == abs.len and e.mtime == mtime and e.size == size and std.mem.eql(u8, e.path[0..e.len], abs)) {
+            hit = e.value;
+            break;
+        }
+    }
+    if (hit == null and builtin.is_test) st.test_reads += 1;
+    st.mutex.unlock();
+    if (hit) |v| return v;
+    const value = computeExpertTargets(io, a, abs) orelse {
+        // An unreadable header is not cached: a transient failure retries instead of sticking.
+        return null;
+    };
+    // The key is path + mtime + size, not a content hash: a rewrite preserving both keeps the entry.
+    // The read happened after the stat: cache only when the file still matches the key.
+    const after = std.Io.Dir.cwd().statFile(io, abs, .{}) catch return value;
+    if (after.mtime.nanoseconds != mtime or after.size != size) return value;
+    st.mutex.lock();
+    defer st.mutex.unlock();
+    // The ring cursor is its own: `count` caps at the entry count, so `count % len` would overwrite slot 0 forever.
+    const slot = st.next;
+    st.next = (st.next + 1) % st.entries.len;
+    if (st.count < st.entries.len) st.count += 1;
+    st.entries[slot] = .{ .len = abs.len, .mtime = mtime, .size = size, .value = value };
+    @memcpy(st.entries[slot].path[0..abs.len], abs);
+    return value;
+}
+
+/// The attach's file copies for a memory bill: three for a stacked expert adapter, two for attention-only.
+/// One owner for the 3/2 rule, so the load guard and the resident bill cannot drift.
+pub fn attachCopyCount(path: []const u8) u64 {
+    return if (adapterHasExpertTargets(path) orelse true) 3 else 2;
+}
+
+/// The weights file's byte size for a launch or runtime adapter spec (file or directory).
+pub fn specFileBytes(path: []const u8) u64 {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const a = std.heap.c_allocator;
+    const weights = resolveAdapterWeights(io, a, path) catch return 0;
+    defer a.free(weights);
+    const st = std.Io.Dir.cwd().statFile(io, weights, .{}) catch return 0;
+    return st.size;
+}
+
+
+/// The cache identity for a registered request-level adapter id.
+pub fn runtimeIdentity(id: u64) ?u64 {
+    if (id == 0) return null;
+    const st = runtime_shared.get();
+    runtimeLock(st);
+    defer runtimeUnlock(st);
+    st.clock +%= 1;
+    for (st.entries[0..st.count]) |*e| if (e.id == id) {
+        e.last_use = st.clock;
+        return e.identity;
+    };
+    return null;
+}
+
+/// The cache impact of a runtime adapter, or `.kv` when it is not registered (conservative).
+pub fn runtimeCacheImpact(id: u64) CacheImpact {
+    if (id == 0 or id == FORCE_BASE_ID) return .none;
+    const st = runtime_shared.get();
+    runtimeLock(st);
+    defer runtimeUnlock(st);
+    for (st.entries[0..st.count]) |e| if (e.id == id) return e.cache_impact;
+    // Launch adapters are not in the runtime registry: their impact is classified once at setLaunch.
+    const lst = launch_shared.get();
+    if (lst.single) |s| if (lst.single_identity == id) return s.cache_impact;
+    for (lst.modules[0..lst.module_count]) |m| if (m.id == id) return m.cache_impact;
+    return .kv;
+}
+
+/// File-header classification reused by launch adapters and runtime registrations.
+fn adapterCacheImpact(path: []const u8) CacheImpact {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const a = std.heap.c_allocator;
+    const weights = resolveAdapterWeights(io, a, path) catch return .kv;
+    defer a.free(weights);
+    var abs_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const abs_n = std.Io.Dir.cwd().realPathFile(io, weights, &abs_buf) catch return .kv;
+    return computeCacheImpact(io, a, abs_buf[0..abs_n]) orelse .kv;
+}
+
+/// Invalidate adapter K/V after its weights leave the trunk: the next request under the same id must not reuse
+/// entries written with the old weights. Bumped on eviction, so a re-registered id keys a fresh namespace.
+const EpochEntry = struct { id: u64, epoch: u64, reuse_stale: bool = false, shared_written: bool = false };
+const OverflowFlag = struct { id: u64 = 0, reuse_stale: bool = false, shared_written: bool = false };
+
+const EpochState = struct {
+    lock: os_mutex.Mutex = .{},
+    // One entry per runtime adapter the registry can hold, plus 0 (the shared namespace).
+    entries: [MAX_RUNTIME_ADAPTERS + 1]EpochEntry = undefined,
+    count: usize = 0,
+    /// Epoch for ids past the table: they all share it, so a bump invalidates every one of them (safe).
+    overflow: u64 = 0,
+    /// Per-id marks for overflow identities: clearing one identity's mark must not clear another's.
+    overflow_flags: [MAX_RUNTIME_ADAPTERS * 16]OverflowFlag = undefined,
+    overflow_flag_count: usize = 0,
+    overflow_reuse_stale: bool = false,
+    overflow_shared_written: bool = false,
+};
+
+/// Adapter cache epochs and their shared-write/reuse marks: read by host, engine slots and the plugin's fold.
+pub const epoch_shared = @import("../util/shared.zig").Shared(EpochState, "lora_epochs", .{}, @This());
+
+fn overflowFlagFor(st: *EpochState, id: u64, create: bool) ?*OverflowFlag {
+    for (st.overflow_flags[0..st.overflow_flag_count]) |*f| if (f.id == id) return f;
+    if (!create or st.overflow_flag_count >= st.overflow_flags.len) return null;
+    st.overflow_flags[st.overflow_flag_count] = .{ .id = id };
+    st.overflow_flag_count += 1;
+    return &st.overflow_flags[st.overflow_flag_count - 1];
+}
+
+/// A namespace for an adapter id and its epoch: hashed, so id 1/epoch 1 neither becomes 0 nor collides with
+/// another adapter's id/epoch pair, and forced nonzero so an adapter never reads the base namespace.
+pub fn mixAdapterEpoch(id: u64, epoch: u64) u64 {
+    var h = std.hash.Wyhash.init(0x6164_6170_7465_7221);
+    h.update(&std.mem.toBytes(id));
+    h.update(&std.mem.toBytes(epoch));
+    const v = h.final();
+    return if (v == 0) 1 else v;
+}
+
+pub fn bumpAdapterCacheEpoch(id: u64) void {
+    const st = epoch_shared.get();
+    st.lock.lock();
+    defer st.lock.unlock();
+    for (st.entries[0..st.count]) |*e| if (e.id == id) {
+        e.epoch += 1;
+        return;
+    };
+    if (st.count < st.entries.len) {
+        st.entries[st.count] = .{ .id = id, .epoch = 1 };
+        st.count += 1;
+        return;
+    }
+    st.overflow += 1;
+}
+
+pub fn adapterCacheEpoch(id: u64) u64 {
+    const st = epoch_shared.get();
+    st.lock.lock();
+    defer st.lock.unlock();
+    for (st.entries[0..st.count]) |e| if (e.id == id) return e.epoch;
+    return st.overflow;
+}
+
+/// The base-namespace epoch: bumped when a shared-written or reuse-stale adapter identity's weights change, so
+/// entries written in the base namespace never match under new weights.
+pub fn bumpSharedAdapterEpoch() void {
+    bumpAdapterCacheEpoch(0);
+}
+
+/// A request with this adapter id opted into reuse-stale: it reads and writes the base namespace, so a later eviction
+/// must move the base epoch too or a request could read entries written with the old weights.
+pub fn noteReuseStaleRequest(id: u64) void {
+    const st = epoch_shared.get();
+    st.lock.lock();
+    defer st.lock.unlock();
+    for (st.entries[0..st.count]) |*e| if (e.id == id) {
+        e.reuse_stale = true;
+        return;
+    };
+    if (st.count < st.entries.len) {
+        st.entries[st.count] = .{ .id = id, .epoch = 0, .reuse_stale = true };
+        st.count += 1;
+        return;
+    }
+    if (overflowFlagFor(st, id, true)) |f| {
+        f.reuse_stale = true;
+        return;
+    }
+    st.overflow_reuse_stale = true;
+}
+
+/// A request with this adapter id wrote under the shared (base) namespace: a later eviction/reload/fold of that
+/// identity must move the base epoch or a request could read entries written with the old weights.
+pub fn noteSharedKvRequest(id: u64) void {
+    const st = epoch_shared.get();
+    st.lock.lock();
+    defer st.lock.unlock();
+    for (st.entries[0..st.count]) |*e| if (e.id == id) {
+        e.shared_written = true;
+        return;
+    };
+    if (st.count < st.entries.len) {
+        st.entries[st.count] = .{ .id = id, .epoch = 0, .shared_written = true };
+        st.count += 1;
+        return;
+    }
+    if (overflowFlagFor(st, id, true)) |f| {
+        f.shared_written = true;
+        return;
+    }
+    st.overflow_shared_written = true;
+}
+
+const EpochFlags = struct { reuse_stale: bool = false, shared_written: bool = false };
+
+fn takeEpochFlagsLocked(st: *EpochState, id: u64) EpochFlags {
+    for (st.entries[0..st.count]) |*e| if (e.id == id) {
+        const f: EpochFlags = .{ .reuse_stale = e.reuse_stale, .shared_written = e.shared_written };
+        e.reuse_stale = false;
+        e.shared_written = false;
+        return f;
+    };
+    if (overflowFlagFor(st, id, false)) |f| {
+        const out: EpochFlags = .{ .reuse_stale = f.reuse_stale, .shared_written = f.shared_written };
+        f.reuse_stale = false;
+        f.shared_written = false;
+        return out;
+    }
+    const out: EpochFlags = .{ .reuse_stale = st.overflow_reuse_stale, .shared_written = st.overflow_shared_written };
+    st.overflow_reuse_stale = false;
+    st.overflow_shared_written = false;
+    return out;
+}
+
+/// Take and clear an identity's shared-write/reuse marks so one weight change bumps the base epoch once.
+fn takeEpochFlags(id: u64) EpochFlags {
+    const st = epoch_shared.get();
+    st.lock.lock();
+    defer st.lock.unlock();
+    return takeEpochFlagsLocked(st, id);
+}
+
+/// An adapter's weights left the trunk: invalidate its own namespace, plus the shared/base namespace when a shared or
+/// reuse-stale request may have placed adapter entries under it.
+pub fn evictAdapterEpoch(id: u64) void {
+    const flags = takeEpochFlags(id);
+    bumpAdapterCacheEpoch(id);
+    if (flags.reuse_stale or flags.shared_written) {
+        // One line per identity weight change: the whole base namespace rebuilds once (documented blast radius).
+        log.info("[cache] adapter {d} left the trunk: base-namespace epoch bumped (all base K/V rebuilds once)\n", .{id});
+        bumpSharedAdapterEpoch();
+    }
+}
+
+fn bumpBaseIfWritten(id: u64, reason: []const u8) void {
+    const ids = [_]u64{id};
+    bumpBaseIfWrittenMany(&ids, reason);
+}
+
+fn bumpBaseIfWrittenMany(ids: []const u64, reason: []const u8) void {
+    if (ids.len == 0) return;
+    const st = epoch_shared.get();
+    st.lock.lock();
+    var any = false;
+    for (ids) |id| {
+        const flags = takeEpochFlagsLocked(st, id);
+        any = any or flags.reuse_stale or flags.shared_written;
+    }
+    st.lock.unlock();
+    if (any) {
+        log.info("[cache] adapter {d} {s}: base-namespace epoch bumped (all base K/V rebuilds once)\n", .{ ids[0], reason });
+        bumpSharedAdapterEpoch();
+    }
+}
+
+/// Before a fold commits its weight change: bump the base epoch when this identity wrote under the shared namespace
+/// or a reuse-stale request borrowed it.
+pub fn bumpSharedEpochIfWritten(id: u64) void {
+    bumpBaseIfWritten(id, "folded before the weights commit");
+}
+
+/// A changed manifest/weights at the same adapter path is a reload: old base-namespace entries must not match the
+/// new identity, so move the base epoch before the new weights are used.
+pub fn bumpSharedEpochOnReload(id: u64) void {
+    const ids = [_]u64{id};
+    bumpSharedEpochOnReloadMany(&ids);
+}
+
+pub fn bumpSharedEpochOnReloadMany(ids: []const u64) void {
+    bumpBaseIfWrittenMany(ids, "reloaded");
+}
+
+/// Whether a runtime adapter id is pinned by a live slot (the trunk's set cache keeps it resident).
+pub fn runtimeAdapterPinned(id: u64) bool {
+    const st = runtime_shared.get();
+    runtimeLock(st);
+    defer runtimeUnlock(st);
+    for (st.entries[0..st.count]) |e| if (e.id == id) return e.pins != 0;
+    return false;
+}
+
+/// A fold re-rounds ONE adapter's weights, so its KV entries written before the fold are stale: each adapter's epoch
+/// keys them apart from the folded ones, and folding adapter A leaves adapter B's cached KV valid.
+const FoldEpochState = struct {
+    lock: os_mutex.Mutex = .{},
+    // Reads are bounded by `count`, so the unused tail never needs an initial value.
+    entries: [MAX_RUNTIME_ADAPTERS + 1]struct { id: u64, epoch: u64 } = undefined,
+    count: usize = 0,
+    /// Epoch for ids past the table: they share it, so a bump invalidates every one of them (safe).
+    overflow: u64 = 0,
+};
+
+pub const fold_epoch_shared = @import("../util/shared.zig").Shared(FoldEpochState, "lora_fold_epochs", .{}, @This());
+
+pub fn bumpFoldEpoch(id: u64) void {
+    const st = fold_epoch_shared.get();
+    st.lock.lock();
+    defer st.lock.unlock();
+    for (st.entries[0..st.count]) |*e| if (e.id == id) {
+        e.epoch += 1;
+        return;
+    };
+    if (st.count < st.entries.len) {
+        st.entries[st.count] = .{ .id = id, .epoch = 1 };
+        st.count += 1;
+        return;
+    }
+    st.overflow += 1;
+}
+
+pub fn foldEpoch(id: u64) u64 {
+    const st = fold_epoch_shared.get();
+    st.lock.lock();
+    defer st.lock.unlock();
+    for (st.entries[0..st.count]) |e| if (e.id == id) return e.epoch;
+    return st.overflow;
+}
+
+/// How many live slots hold a runtime adapter id: a fold is safe only when the requesting slot is the only one.
+pub fn runtimeAdapterPinCount(id: u64) u64 {
+    const st = runtime_shared.get();
+    runtimeLock(st);
+    defer runtimeUnlock(st);
+    for (st.entries[0..st.count]) |e| if (e.id == id) return e.pins;
+    return 0;
+}
+
+/// Pin a runtime adapter id for a live slot; pinned entries are never LRU-evicted.
+pub fn pinRuntimeAdapter(id: u64) bool {
+    if (id == 0) return false;
+    const st = runtime_shared.get();
+    runtimeLock(st);
+    defer runtimeUnlock(st);
+    for (st.entries[0..st.count]) |*e| if (e.id == id) {
+        e.pins += 1;
+        e.registered -|= 1;
+        return true;
+    };
+    return false;
+}
+
+/// Drop a registration hold a request never transferred to a slot (a handler refusal, a failed submit).
+pub fn releaseRuntimeRegistration(id: u64) void {
+    const st = runtime_shared.get();
+    runtimeLock(st);
+    defer runtimeUnlock(st);
+    for (st.entries[0..st.count]) |*e| if (e.id == id) {
+        e.registered -|= 1;
+        return;
+    };
+}
+
+pub fn unpinRuntimeAdapter(id: u64) void {
+    const st = runtime_shared.get();
+    runtimeLock(st);
+    defer runtimeUnlock(st);
+    for (st.entries[0..st.count]) |*e| if (e.id == id) {
+        e.pins -|= 1;
+        return;
+    };
+}
+
+/// The path and scale for a registered request-level adapter id, copied into `buf` so LRU eviction can free
+/// the registry's own copy safely.
+/// True when a runtime adapter id is registered at all (even if its files changed since resolution).
+pub fn runtimeIdExists(id: u64) bool {
+    const st = runtime_shared.get();
+    runtimeLock(st);
+    defer runtimeUnlock(st);
+    for (st.entries[0..st.count]) |e| if (e.id == id) return true;
+    return false;
+}
+
+pub fn runtimeAdapter(id: u64, buf: []u8) ?RuntimeView {
+    const st = runtime_shared.get();
+    runtimeLock(st);
+    st.clock +%= 1;
+    for (st.entries[0..st.count]) |*e| if (e.id == id) {
+        if (e.path.len > buf.len) {
+            runtimeUnlock(st);
+            return null;
+        }
+        const len = e.path.len;
+        @memcpy(buf[0..len], e.path);
+        const scale = e.scale;
+        const fp = e.fingerprint;
+        e.last_use = st.clock;
+        runtimeUnlock(st);
+        // If the files changed after this id was resolved, fail instead of loading edited bytes under the old id.
+        if (!currentAdapterFingerprint(buf[0..len], fp.manifest_hash).eql(fp)) return null;
+        return .{ .path = buf[0..len], .scale = scale };
+    };
+    runtimeUnlock(st);
+    return null;
 }
 
 // ════════════════════════════════════════════════════════════════════════
@@ -2788,6 +3941,70 @@ pub fn writeTestAdapter(a: std.mem.Allocator, path: []const u8, tensors: []const
     return writeTestAdapterMeta(a, path, tensors, &.{});
 }
 
+test "adapterHasExpertTargets caches by path, mtime and size, and keeps the ring bounded" {
+    const cache_state = expert_cache.get();
+    cache_state.mutex.lock();
+    const saved_count = cache_state.count;
+    const saved_entries = cache_state.entries;
+    const saved_reads = cache_state.test_reads;
+    cache_state.count = 0;
+    cache_state.test_reads = 0;
+    cache_state.mutex.unlock();
+    defer {
+        cache_state.mutex.lock();
+        cache_state.count = saved_count;
+        cache_state.entries = saved_entries;
+        cache_state.test_reads = saved_reads;
+        cache_state.mutex.unlock();
+    }
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &pbuf);
+    const root = pbuf[0..root_len];
+
+    const plain = [_]TestTensor{.{ .key = "q_proj.lora_A.weight", .vals = &.{ 1, 2 }, .shape = &.{ 1, 2 } }};
+    const expert = [_]TestTensor{.{ .key = "mlp.experts.gate_up_proj.lora_A.weight", .vals = &.{ 1, 2 }, .shape = &.{ 1, 2 } }};
+
+    const p0 = try std.fmt.allocPrint(a, "{s}/plain.safetensors", .{root});
+    defer a.free(p0);
+    try writeTestAdapter(a, p0, &plain);
+    try std.testing.expectEqual(false, adapterHasExpertTargets(p0).?);
+
+    const p1 = try std.fmt.allocPrint(a, "{s}/expert.safetensors", .{root});
+    defer a.free(p1);
+    try writeTestAdapter(a, p1, &expert);
+    try std.testing.expectEqual(true, adapterHasExpertTargets(p1).?);
+
+    // A rewrite changes mtime and size: the cached false must not stick.
+    try writeTestAdapter(a, p0, &expert);
+    try std.testing.expectEqual(true, adapterHasExpertTargets(p0).?);
+
+    // Nine distinct adapters fill the ring: ring-8 is resident (no read) and the count stays at its cap.
+    for (0..9) |i| {
+        const p = try std.fmt.allocPrint(a, "{s}/ring-{d}.safetensors", .{ root, i });
+        defer a.free(p);
+        try writeTestAdapter(a, p, &plain);
+        _ = adapterHasExpertTargets(p);
+    }
+    try std.testing.expectEqual(@as(usize, 8), expert_cache.get().count);
+    // A resident entry is served from the cache: no header read moves.
+    cache_state.mutex.lock();
+    const reads_before = cache_state.test_reads;
+    cache_state.mutex.unlock();
+    const ring8 = try std.fmt.allocPrint(a, "{s}/ring-8.safetensors", .{root});
+    defer a.free(ring8);
+    try std.testing.expectEqual(false, adapterHasExpertTargets(ring8).?);
+    cache_state.mutex.lock();
+    const reads_after = cache_state.test_reads;
+    cache_state.mutex.unlock();
+    try std.testing.expectEqual(reads_before, reads_after);
+    // The first adapter still returns its correct value.
+    try std.testing.expectEqual(true, adapterHasExpertTargets(p0).?);
+}
+
 /// `writeTestAdapter` with the file's metadata pairs (name, value).
 pub fn writeTestAdapterMeta(a: std.mem.Allocator, path: []const u8, tensors: []const TestTensor, meta: []const [2][*:0]const u8) !void {
     const tmap = mlx.mlx_map_string_to_array_new();
@@ -3510,7 +4727,14 @@ test "parseSpec splits a trailing numeric scale and keeps a path with a non-nume
 }
 
 test "launchNamespace keys a launch's adapters per model and propsFor matches the launch's dir" {
-    setLaunch("/models/base", .{ .path = "/adapters/pi" }, &.{});
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+    try tmp.dir.writeFile(io, .{ .sub_path = "adapter_config.json", .data = "{\"fine_tune_type\":\"lora\",\"lora_parameters\":{\"rank\":2,\"scale\":20.0}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "adapters.safetensors", .data = "aaaa" });
+    setLaunch("/models/base", .{ .path = root }, &.{});
     defer setLaunch("", null, &.{});
     var buf: [64]u8 = undefined;
     try testing.expect(launchNamespace(&buf, "/models/base") != null);
@@ -3713,6 +4937,21 @@ test "loadPeft: an mlx-lm adapter loads in Ref's orientation at its own scale; a
     var got: [in * r]f32 = undefined;
     try testToF32(e.at, &got, s);
     for (got, av) |g, w| try testing.expectApproxEqAbs(w, g, 1e-3);
+    // A weights-only adapter (no adapter_config.json) is valid: the manifest/request scale applies, else 1.0.
+    try tmp.dir.deleteFile(io, "adapter_config.json");
+    var plain = try loadPeft(io, al, root, .qwen3_5, null, true);
+    defer {
+        al.free(plain.name);
+        plain.file.deinit();
+    }
+    try testing.expectEqual(@as(usize, 1), plain.file.entries.len);
+    try testing.expectApproxEqAbs(@as(f32, 1.0), plain.file.entries[0].scale, 1e-6);
+    var scaled = try loadPeft(io, al, root, .qwen3_5, 2.0, true);
+    defer {
+        al.free(scaled.name);
+        scaled.file.deinit();
+    }
+    try testing.expectApproxEqAbs(@as(f32, 2.0), scaled.file.entries[0].scale, 1e-6);
 
     const stray = try pair(al, "language_model.model.layers.0.mlp.not_a_projection.lora_a", "language_model.model.layers.0.mlp.not_a_projection.lora_b");
     defer al.free(stray);
@@ -3906,4 +5145,453 @@ test "addTo over a row split's share: every row comes out as the whole sequence'
             try testing.expectEqual(@as(f32, 0), try parity.maxAbsDiffF32(got, part[2], s));
         }
     }
+}
+
+test "runtime registry eviction: past grace picks the oldest, a burst falls back to the oldest unpinned" {
+    var entries = [_]RuntimeAdapter{
+        .{ .id = 1, .last_use = 999, .pins = 0 },
+        .{ .id = 2, .last_use = 10, .pins = 0 },
+        .{ .id = 3, .last_use = 500, .pins = 2 },
+    };
+    // Past grace: the oldest entry outside the window wins, pinned entries are skipped.
+    try testing.expectEqual(@as(?usize, 1), pickEvictionSlot(&entries, 5000));
+    // A registration burst leaves none past grace: fall back to the oldest unpinned.
+    try testing.expectEqual(@as(?usize, 1), pickEvictionSlot(&entries, 2000));
+    // Every entry pinned: no victim.
+    entries[0].pins = 1;
+    entries[1].pins = 1;
+    try testing.expectEqual(@as(?usize, null), pickEvictionSlot(&entries, 5000));
+}
+
+test "adapter cache impact: only a head/no-trunk adapter is KV-neutral" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &pbuf);
+    const root = pbuf[0..root_len];
+    const head = [_]TestTensor{.{ .key = "lm_head.lora_A.weight", .vals = &.{ 1, 2 }, .shape = &.{ 1, 2 } }};
+    const attn = [_]TestTensor{.{ .key = "model.layers.0.self_attn.q_proj.lora_A.weight", .vals = &.{ 1, 2 }, .shape = &.{ 1, 2 } }};
+    const gdn_a = [_]TestTensor{.{ .key = "model.layers.0.linear_attn.in_proj_a.lora_A.weight", .vals = &.{ 1, 2 }, .shape = &.{ 1, 2 } }};
+    const mlp = [_]TestTensor{.{ .key = "model.layers.0.mlp.down_proj.lora_A.weight", .vals = &.{ 1, 2 }, .shape = &.{ 1, 2 } }};
+    inline for (.{ .{ "head", &head, CacheImpact.none }, .{ "attn", &attn, .kv }, .{ "gdn-a", &gdn_a, .state }, .{ "mlp", &mlp, .kv } }) |case| {
+        const path = try std.fmt.allocPrint(a, "{s}/{s}.safetensors", .{ root, case[0] });
+        defer a.free(path);
+        try writeTestAdapter(a, path, case[1]);
+        var abs_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const abs_n = try std.Io.Dir.cwd().realPathFile(io, path, &abs_buf);
+        try testing.expectEqual(case[2], computeCacheImpact(io, a, abs_buf[0..abs_n]).?);
+    }
+}
+
+test "runtime cache impact: a head-only adapter registers as KV-neutral" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    const head = [_]TestTensor{.{ .key = "lm_head.lora_A.weight", .vals = &.{ 1, 2 }, .shape = &.{ 1, 2 } }};
+    const weights = try std.fmt.allocPrint(testing.allocator, "{s}/head.safetensors", .{dir});
+    defer testing.allocator.free(weights);
+    try writeTestAdapter(testing.allocator, weights, &head);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "adapter_config.json", .data = "{\"peft_type\":\"LORA\",\"r\":4,\"lora_alpha\":8,\"target_modules\":[\"lm_head\"]}" });
+    const id = try registerRuntimeAdapter(weights, null, 0, weights);
+    try testing.expectEqual(CacheImpact.none, runtimeCacheImpact(id));
+    releaseRuntimeRegistration(id);
+}
+
+test "runtime adapter reload: a changed manifest at the same path moves the base epoch when the old identity was shared-written" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    const head = [_]TestTensor{.{ .key = "lm_head.lora_A.weight", .vals = &.{ 1, 2 }, .shape = &.{ 1, 2 } }};
+    const weights = try std.fmt.allocPrint(testing.allocator, "{s}/head.safetensors", .{dir});
+    defer testing.allocator.free(weights);
+    try writeTestAdapter(testing.allocator, weights, &head);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "adapter_config.json", .data = "{\"peft_type\":\"LORA\",\"r\":4,\"lora_alpha\":8,\"target_modules\":[\"lm_head\"]}" });
+    const first = try registerRuntimeAdapter(weights, null, 0, weights);
+    defer releaseRuntimeRegistration(first);
+    const before = adapterCacheEpoch(0);
+    noteSharedKvRequest(first);
+    const second = try registerRuntimeAdapter(weights, null, 123, weights);
+    defer releaseRuntimeRegistration(second);
+    try testing.expect(second != first);
+    try testing.expectEqual(before + 1, adapterCacheEpoch(0));
+}
+
+test "adapter cache epoch: fold/reload base bump only for shared-written or reuse-stale identities" {
+    const id = 800_001;
+    const base = adapterCacheEpoch(0);
+    bumpSharedEpochIfWritten(id);
+    try testing.expectEqual(base, adapterCacheEpoch(0));
+    noteSharedKvRequest(id);
+    bumpSharedEpochIfWritten(id);
+    try testing.expectEqual(base + 1, adapterCacheEpoch(0));
+    bumpSharedEpochIfWritten(id);
+    try testing.expectEqual(base + 1, adapterCacheEpoch(0));
+    const id2 = 800_002;
+    noteReuseStaleRequest(id2);
+    bumpSharedEpochIfWritten(id2);
+    try testing.expectEqual(base + 2, adapterCacheEpoch(0));
+}
+
+test "fold epoch: adapters past the table share an overflow epoch" {
+    const base: u64 = 900_000;
+    const n = MAX_RUNTIME_ADAPTERS + 3;
+    for (0..n) |i| bumpFoldEpoch(base + i);
+    for (0..n) |i| try std.testing.expect(foldEpoch(base + i) != 0);
+}
+
+test "adapter cache epoch: namespaces never collide with the base or each other" {
+    const a = mixAdapterEpoch(1, 1);
+    const b = mixAdapterEpoch(1, 0);
+    try testing.expect(a != 0 and b != 0);
+    try testing.expect(a != b);
+    try testing.expect(mixAdapterEpoch(3, 1) != mixAdapterEpoch(2, 0));
+    try testing.expect(mixAdapterEpoch(1, 1) != mixAdapterEpoch(2, 1));
+}
+
+test "adapter cache epoch: an eviction bumps the adapter and the shared namespace, never past the registry cap" {
+    const first = adapterCacheEpoch(91);
+    const shared_first = adapterCacheEpoch(0);
+    bumpAdapterCacheEpoch(91);
+    bumpSharedAdapterEpoch();
+    try testing.expectEqual(first + 1, adapterCacheEpoch(91));
+    try testing.expectEqual(shared_first + 1, adapterCacheEpoch(0));
+    // Eviction moves the base namespace only when a request wrote shared entries or borrowed another identity's.
+    const off = env.override(.MLX_SERVE_ADAPTER_SHARED_KV, "0");
+    defer off.restore();
+    const base_first = adapterCacheEpoch(0);
+    evictAdapterEpoch(700_001);
+    try testing.expectEqual(base_first, adapterCacheEpoch(0));
+    noteReuseStaleRequest(700_002);
+    evictAdapterEpoch(700_002);
+    try testing.expectEqual(base_first + 1, adapterCacheEpoch(0));
+    noteSharedKvRequest(700_003);
+    evictAdapterEpoch(700_003);
+    try testing.expectEqual(base_first + 2, adapterCacheEpoch(0));
+    // The marks are consumed by the bump: a later eviction of the same identity does not invalidate base again.
+    evictAdapterEpoch(700_003);
+    try testing.expectEqual(base_first + 2, adapterCacheEpoch(0));
+    // Every runtime id the registry admits gets its own entry; an id past the table invalidates through the
+    // shared overflow epoch rather than being silently dropped.
+    const base: u64 = 500_000;
+    var i: u64 = base;
+    while (i < base + MAX_RUNTIME_ADAPTERS) : (i += 1) {
+        const before = adapterCacheEpoch(i);
+        bumpAdapterCacheEpoch(i);
+        try testing.expectEqual(before + 1, adapterCacheEpoch(i));
+    }
+    const overflow_before = adapterCacheEpoch(base + MAX_RUNTIME_ADAPTERS);
+    bumpAdapterCacheEpoch(base + MAX_RUNTIME_ADAPTERS);
+    try testing.expectEqual(overflow_before + 1, adapterCacheEpoch(base + MAX_RUNTIME_ADAPTERS));
+}
+
+
+
+
+
+test "runtimeAdapter guard detects a manifest-only edit" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    const weights = try std.fmt.allocPrint(testing.allocator, "{s}/weights.safetensors", .{dir});
+    defer testing.allocator.free(weights);
+    const plain = [_]TestTensor{.{ .key = "q_proj.lora_A.weight", .vals = &.{ 1, 2 }, .shape = &.{ 1, 2 } }};
+    try writeTestAdapter(testing.allocator, weights, &plain);
+    const m1 = "{\"kind\":\"lora\",\"defaults\":{\"scale\":1.0}}";
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "manifest.json", .data = m1 });
+    const id = try registerRuntimeAdapter(dir, 1.0, manifestHashBytes(m1), "omp");
+    defer releaseRuntimeRegistration(id);
+    try testing.expect(runtimeAdapter(id, &buf) != null);
+    const m2 = "{\"kind\":\"lora\",\"defaults\":{\"scale\":2.0}}";
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "manifest.json", .data = m2 });
+    try testing.expect(runtimeAdapter(id, &buf) == null);
+}
+test "runtime adapter identity: KV-neutral adapter ignores scale" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    const weights = try std.fmt.allocPrint(testing.allocator, "{s}/head.safetensors", .{dir});
+    defer testing.allocator.free(weights);
+    const head = [_]TestTensor{.{ .key = "lm_head.lora_A.weight", .vals = &.{ 1, 2 }, .shape = &.{ 1, 2 } }};
+    try writeTestAdapter(testing.allocator, weights, &head);
+    const id1 = try registerRuntimeAdapter(weights, 1.0, 0, "head");
+    defer releaseRuntimeRegistration(id1);
+    const id2 = try registerRuntimeAdapter(weights, 2.0, 0, "head");
+    defer releaseRuntimeRegistration(id2);
+    try testing.expect(id1 != id2);
+    try testing.expectEqual(runtimeIdentity(id1), runtimeIdentity(id2));
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    try testing.expectEqual(@as(?f32, 1.0), runtimeAdapter(id1, &path_buf).?.scale);
+    try testing.expectEqual(@as(?f32, 2.0), runtimeAdapter(id2, &path_buf).?.scale);
+}
+
+test "a packed MLX affine 8-bit LoRA pair dequantizes at load; missing companions refuse" {
+    try clearMlxError();
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+
+    const r: usize = 32;
+    const in: usize = 32;
+    const out: usize = 8;
+    // Affine 8-bit group 32: scale 0.5, bias 0, element j = j * 0.5; four little-endian bytes per uint32.
+    var packed_a: [r * (in / 4)]u32 = undefined;
+    for (0..r) |row| for (0..in / 4) |w| {
+        var word: u32 = 0;
+        for (0..4) |b| word |= @as(u32, @intCast(w * 4 + b)) << @intCast(b * 8);
+        packed_a[row * (in / 4) + w] = word;
+    };
+    var packed_b: [out * (r / 4)]u32 = undefined;
+    for (0..out) |row| for (0..r / 4) |w| {
+        var word: u32 = 0;
+        for (0..4) |b| word |= @as(u32, @intCast(w * 4 + b)) << @intCast(b * 8);
+        packed_b[row * (r / 4) + w] = word;
+    };
+    var sc_a: [r]f32 = @splat(0.5);
+    var bi_a: [r]f32 = @splat(0.0);
+    var sc_b: [out]f32 = @splat(0.5);
+    var bi_b: [out]f32 = @splat(0.0);
+    var data: [(packed_a.len + packed_b.len) * 4 + (r + r + out + out) * 2]u8 = undefined;
+    var off: usize = 0;
+    @memcpy(data[off..][0 .. packed_a.len * 4], std.mem.sliceAsBytes(&packed_a));
+    off += packed_a.len * 4;
+    bf16Bytes(&sc_a, data[off..][0 .. r * 2]);
+    off += r * 2;
+    bf16Bytes(&bi_a, data[off..][0 .. r * 2]);
+    off += r * 2;
+    @memcpy(data[off..][0 .. packed_b.len * 4], std.mem.sliceAsBytes(&packed_b));
+    off += packed_b.len * 4;
+    bf16Bytes(&sc_b, data[off..][0 .. out * 2]);
+    off += out * 2;
+    bf16Bytes(&bi_b, data[off..][0 .. out * 2]);
+    off += out * 2;
+    try testing.expectEqual(data.len, off);
+
+    const a_w = r * (in / 4) * 4;
+    const b_w = out * (r / 4) * 4;
+    const hdr =
+        \\{"__metadata__":{"format":"mlx-affine-8bit"},
+        \\"base_model.model.layers.0.linear_attn.in_proj_qkv.lora_A.weight":{"dtype":"U32","shape":[32,8],"data_offsets":[0,1024]},
+        \\"base_model.model.layers.0.linear_attn.in_proj_qkv.lora_A.scales":{"dtype":"BF16","shape":[32,1],"data_offsets":[1024,1088]},
+        \\"base_model.model.layers.0.linear_attn.in_proj_qkv.lora_A.biases":{"dtype":"BF16","shape":[32,1],"data_offsets":[1088,1152]},
+        \\"base_model.model.layers.0.linear_attn.in_proj_qkv.lora_B.weight":{"dtype":"U32","shape":[8,8],"data_offsets":[1152,1408]},
+        \\"base_model.model.layers.0.linear_attn.in_proj_qkv.lora_B.scales":{"dtype":"BF16","shape":[8,1],"data_offsets":[1408,1424]},
+        \\"base_model.model.layers.0.linear_attn.in_proj_qkv.lora_B.biases":{"dtype":"BF16","shape":[8,1],"data_offsets":[1424,1440]}}
+    ;
+    try writeSafetensors(tmp.dir, io, "quant.safetensors", hdr, &data);
+    const path = try std.fmt.allocPrint(a, "{s}/quant.safetensors", .{root});
+    defer a.free(path);
+    var file = try loadFile(a, path, .qwen4_exp);
+    defer file.deinit();
+    try testing.expectEqual(@as(u32, 0), file.incomplete);
+    try testing.expectEqual(@as(usize, 1), file.entries.len);
+    try testing.expectEqualStrings("layers.0.linear_attn.in_proj_qkv", file.entries[0].module);
+    try testing.expectEqualSlices(c_int, &.{ in, r }, mlx.getShape(file.entries[0].at));
+    try testing.expectEqualSlices(c_int, &.{ r, out }, mlx.getShape(file.entries[0].bt));
+    _ = mlx.mlx_array_eval(file.entries[0].at);
+    _ = mlx.mlx_array_eval(file.entries[0].bt);
+    const at_data = mlx.mlx_array_data_bfloat16(file.entries[0].at) orelse return error.NoData;
+    const bt_data = mlx.mlx_array_data_bfloat16(file.entries[0].bt) orelse return error.NoData;
+    try testing.expectEqual(@as(f32, @floatFromInt(in - 1)) * 0.5, @as(f32, @bitCast(@as(u32, at_data[(in - 1) * r]) << 16)));
+    try testing.expectEqual(@as(f32, @floatFromInt(r - 1)) * 0.5, @as(f32, @bitCast(@as(u32, bt_data[(r - 1) * out]) << 16)));
+    // A packed weight without its companions refuses by name.
+    const bad_hdr =
+        \\{"base_model.model.layers.0.linear_attn.in_proj_qkv.lora_A.weight":{"dtype":"U32","shape":[32,8],"data_offsets":[0,1024]},
+        \\"base_model.model.layers.0.linear_attn.in_proj_qkv.lora_B.weight":{"dtype":"U32","shape":[8,8],"data_offsets":[1024,1280]}}
+    ;
+    var bad_data: [a_w + b_w]u8 = @splat(0);
+    try writeSafetensors(tmp.dir, io, "bad.safetensors", bad_hdr, &bad_data);
+    const bad_path = try std.fmt.allocPrint(a, "{s}/bad.safetensors", .{root});
+    defer a.free(bad_path);
+    try testing.expectError(error.BadQuantizedAdapter, loadFile(a, bad_path, .qwen4_exp));
+    // A packed adapter without the `mlx-affine-8bit` metadata format refuses: a 4-bit pack can share
+    // the packed/scales shape ratio of an 8-bit pack.
+    const nometa_hdr =
+        \\{"base_model.model.layers.0.linear_attn.in_proj_qkv.lora_A.weight":{"dtype":"U32","shape":[32,8],"data_offsets":[0,1024]},
+        \\"base_model.model.layers.0.linear_attn.in_proj_qkv.lora_A.scales":{"dtype":"BF16","shape":[32,1],"data_offsets":[1024,1088]},
+        \\"base_model.model.layers.0.linear_attn.in_proj_qkv.lora_A.biases":{"dtype":"BF16","shape":[32,1],"data_offsets":[1088,1152]},
+        \\"base_model.model.layers.0.linear_attn.in_proj_qkv.lora_B.weight":{"dtype":"U32","shape":[8,8],"data_offsets":[1152,1408]},
+        \\"base_model.model.layers.0.linear_attn.in_proj_qkv.lora_B.scales":{"dtype":"BF16","shape":[8,1],"data_offsets":[1408,1424]},
+        \\"base_model.model.layers.0.linear_attn.in_proj_qkv.lora_B.biases":{"dtype":"BF16","shape":[8,1],"data_offsets":[1424,1440]}}
+    ;
+    try writeSafetensors(tmp.dir, io, "nometa.safetensors", nometa_hdr, &data);
+    const nometa_path = try std.fmt.allocPrint(a, "{s}/nometa.safetensors", .{root});
+    defer a.free(nometa_path);
+    try testing.expectError(error.BadQuantizedAdapter, loadFile(a, nometa_path, .qwen4_exp));
+
+    // A group size of 16 is a 4-bit-like layout and refuses; group 128 is a valid 8-bit group.
+    const g16_hdr =
+        \\{"__metadata__":{"format":"mlx-affine-8bit"},
+        \\"base_model.model.layers.0.linear_attn.in_proj_qkv.lora_A.weight":{"dtype":"U32","shape":[32,8],"data_offsets":[0,1024]},
+        \\"base_model.model.layers.0.linear_attn.in_proj_qkv.lora_A.scales":{"dtype":"BF16","shape":[32,8],"data_offsets":[1024,1536]},
+        \\"base_model.model.layers.0.linear_attn.in_proj_qkv.lora_A.biases":{"dtype":"BF16","shape":[32,8],"data_offsets":[1536,2048]},
+        \\"base_model.model.layers.0.linear_attn.in_proj_qkv.lora_B.weight":{"dtype":"U32","shape":[8,8],"data_offsets":[2048,2304]},
+        \\"base_model.model.layers.0.linear_attn.in_proj_qkv.lora_B.scales":{"dtype":"BF16","shape":[8,1],"data_offsets":[2304,2320]},
+        \\"base_model.model.layers.0.linear_attn.in_proj_qkv.lora_B.biases":{"dtype":"BF16","shape":[8,1],"data_offsets":[2320,2336]}}
+    ;
+    var g16_data: [2336]u8 = @splat(0);
+    try writeSafetensors(tmp.dir, io, "g16.safetensors", g16_hdr, &g16_data);
+    const g16_path = try std.fmt.allocPrint(a, "{s}/g16.safetensors", .{root});
+    defer a.free(g16_path);
+    try testing.expectError(error.BadQuantizedAdapter, loadFile(a, g16_path, .qwen4_exp));
+
+    const g128_hdr =
+        \\{"__metadata__":{"format":"mlx-affine-8bit"},
+        \\"base_model.model.layers.0.linear_attn.in_proj_qkv.lora_A.weight":{"dtype":"U32","shape":[32,32],"data_offsets":[0,4096]},
+        \\"base_model.model.layers.0.linear_attn.in_proj_qkv.lora_A.scales":{"dtype":"BF16","shape":[32,1],"data_offsets":[4096,4160]},
+        \\"base_model.model.layers.0.linear_attn.in_proj_qkv.lora_A.biases":{"dtype":"BF16","shape":[32,1],"data_offsets":[4160,4224]},
+        \\"base_model.model.layers.0.linear_attn.in_proj_qkv.lora_B.weight":{"dtype":"U32","shape":[8,8],"data_offsets":[4224,4480]},
+        \\"base_model.model.layers.0.linear_attn.in_proj_qkv.lora_B.scales":{"dtype":"BF16","shape":[8,1],"data_offsets":[4480,4496]},
+        \\"base_model.model.layers.0.linear_attn.in_proj_qkv.lora_B.biases":{"dtype":"BF16","shape":[8,1],"data_offsets":[4496,4512]}}
+    ;
+    var g128_data: [4512]u8 = @splat(0);
+    try writeSafetensors(tmp.dir, io, "g128.safetensors", g128_hdr, &g128_data);
+    const g128_path = try std.fmt.allocPrint(a, "{s}/g128.safetensors", .{root});
+    defer a.free(g128_path);
+    var g128 = try loadFile(a, g128_path, .qwen4_exp);
+    defer g128.deinit();
+    try testing.expectEqual(@as(usize, 1), g128.entries.len);
+    try testing.expect(!mlx.errorPending());
+}
+
+test "a stacked expert adapter with its own .alpha scales by the rank axis" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    const path = try std.fmt.allocPrint(a, "{s}/expert.safetensors", .{root});
+    defer a.free(path);
+    var av: [2 * 4 * 8]f32 = @splat(0.1);
+    var bv: [2 * 16 * 4]f32 = @splat(0.2);
+    const tensors = [_]TestTensor{
+        .{ .key = "base_model.model.layers.0.mlp.experts.gate_up_proj.lora_A.weight", .vals = &av, .shape = &.{ 2, 4, 8 } },
+        .{ .key = "base_model.model.layers.0.mlp.experts.gate_up_proj.lora_B.weight", .vals = &bv, .shape = &.{ 2, 16, 4 } },
+        .{ .key = "base_model.model.layers.0.mlp.experts.gate_up_proj.alpha", .vals = &.{8}, .shape = &.{} },
+    };
+    try writeTestAdapter(a, path, &tensors);
+    var file = try loadFile(a, path, .qwen4_exp);
+    defer file.deinit();
+    try testing.expectEqual(@as(usize, 1), file.entries.len);
+    // alpha / rank = 8 / 4, not alpha / expert count (8 / 2).
+    try testing.expectApproxEqAbs(@as(f32, 2.0), file.entries[0].scale, 1e-6);
+    try testing.expect(file.entries[0].has_alpha);
+}
+
+test "loadPeft keeps a per-module .alpha scale; the config scale applies only without one" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const module = "base_model.model.model.llm.layers.0.attn.wq_du";
+    const hdr = try std.fmt.allocPrint(a, "{{\"{s}.lora_A.weight\":{{\"dtype\":\"BF16\",\"shape\":[2,3],\"data_offsets\":[0,12]}},\"{s}.lora_B.weight\":{{\"dtype\":\"BF16\",\"shape\":[4,2],\"data_offsets\":[12,28]}},\"{s}.alpha\":{{\"dtype\":\"BF16\",\"shape\":[],\"data_offsets\":[28,30]}}}}", .{ module, module, module });
+    defer a.free(hdr);
+    var body: [30]u8 = undefined;
+    var av: [6]f32 = @splat(0.1);
+    var bv: [8]f32 = @splat(0.2);
+    bf16Bytes(&av, body[0..12]);
+    bf16Bytes(&bv, body[12..28]);
+    var alpha: [1]f32 = .{6.0};
+    bf16Bytes(&alpha, body[28..30]);
+    try writeSafetensors(tmp.dir, io, "adapter_model.safetensors", hdr, &body);
+    try tmp.dir.writeFile(io, .{ .sub_path = "adapter_config.json", .data = "{\"peft_type\":\"LORA\",\"r\":2,\"lora_alpha\":4.0,\"target_modules\":[\"wq_du\"],\"use_dora\":false}" });
+    const spec = try std.fmt.allocPrint(a, "{s}/adapter_model.safetensors", .{root});
+    defer a.free(spec);
+    var ad = try loadPeft(io, a, spec, .inkling2, null, true);
+    defer {
+        a.free(ad.name);
+        ad.file.deinit();
+    }
+    try testing.expectApproxEqAbs(@as(f32, 3.0), ad.file.entries[0].scale, 1e-6); // alpha 6 / rank 2
+    var ad2 = try loadPeft(io, a, spec, .inkling2, 0.5, true);
+    defer {
+        a.free(ad2.name);
+        ad2.file.deinit();
+    }
+    try testing.expectApproxEqAbs(@as(f32, 0.5), ad2.file.entries[0].scale, 1e-6);
+}
+
+test "runtime adapter reload: scale-only keeps base epoch; file edit or symlink retarget bumps" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    const dir_a = try std.fs.path.join(testing.allocator, &.{ base, "a" });
+    defer testing.allocator.free(dir_a);
+    try std.Io.Dir.cwd().createDirPath(testing.io, dir_a);
+    const dir_b = try std.fs.path.join(testing.allocator, &.{ base, "b" });
+    defer testing.allocator.free(dir_b);
+    try std.Io.Dir.cwd().createDirPath(testing.io, dir_b);
+    const wa = try std.fmt.allocPrint(testing.allocator, "{s}/weights.safetensors", .{dir_a});
+    defer testing.allocator.free(wa);
+    const wb = try std.fmt.allocPrint(testing.allocator, "{s}/weights.safetensors", .{dir_b});
+    defer testing.allocator.free(wb);
+    const plain = [_]TestTensor{.{ .key = "q_proj.lora_A.weight", .vals = &.{ 1, 2 }, .shape = &.{ 1, 2 } }};
+    try writeTestAdapter(testing.allocator, wa, &plain);
+    try writeTestAdapter(testing.allocator, wb, &plain);
+    const base_epoch = adapterCacheEpoch(0);
+    const id1 = try registerRuntimeAdapter(wa, 1.0, 0, "omp");
+    defer releaseRuntimeRegistration(id1);
+    noteSharedKvRequest(id1);
+    const id2 = try registerRuntimeAdapter(wa, 2.0, 0, "omp");
+    defer releaseRuntimeRegistration(id2);
+    try testing.expect(id2 != id1);
+    try testing.expectEqual(base_epoch, adapterCacheEpoch(0));
+    noteSharedKvRequest(id2);
+    const changed = [_]TestTensor{.{ .key = "q_proj.lora_A.weight", .vals = &.{ 4, 5, 6 }, .shape = &.{ 1, 3 } }};
+    try writeTestAdapter(testing.allocator, wa, &changed);
+    const id3 = try registerRuntimeAdapter(wa, 2.0, 0, "omp");
+    defer releaseRuntimeRegistration(id3);
+    try testing.expectEqual(base_epoch + 1, adapterCacheEpoch(0));
+    noteSharedKvRequest(id2);
+    const id4 = try registerRuntimeAdapter(wb, 2.0, 0, "omp");
+    defer releaseRuntimeRegistration(id4);
+    try testing.expect(id4 != id2);
+    try testing.expectEqual(base_epoch + 2, adapterCacheEpoch(0));
+    // Same physical adapter reached as a directory then as its absolute weights file still reloads.
+    const dir_c = try std.fs.path.join(testing.allocator, &.{ base, "c" });
+    defer testing.allocator.free(dir_c);
+    try std.Io.Dir.cwd().createDirPath(testing.io, dir_c);
+    const wc = try std.fmt.allocPrint(testing.allocator, "{s}/adapter_model.safetensors", .{dir_c});
+    defer testing.allocator.free(wc);
+    try writeTestAdapter(testing.allocator, wc, &plain);
+    const idc1 = try registerRuntimeAdapter(dir_c, null, 0, "c_name");
+    defer releaseRuntimeRegistration(idc1);
+    noteSharedKvRequest(idc1);
+    try writeTestAdapter(testing.allocator, wc, &changed);
+    const idc2 = try registerRuntimeAdapter(wc, null, 0, wc);
+    defer releaseRuntimeRegistration(idc2);
+    try testing.expectEqual(base_epoch + 3, adapterCacheEpoch(0));
+}
+
+test "adapter identity: omitted and explicit file-derived scale hash the same for weights-only adapters" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    const weights = try std.fmt.allocPrint(testing.allocator, "{s}/weights.safetensors", .{dir});
+    defer testing.allocator.free(weights);
+    const plain = [_]TestTensor{.{ .key = "q_proj.lora_A.weight", .vals = &.{ 1, 2 }, .shape = &.{ 1, 2 } }};
+    try writeTestAdapter(testing.allocator, weights, &plain);
+    var h1 = std.hash.Wyhash.init(0);
+    var h2 = std.hash.Wyhash.init(0);
+    try testing.expect(hashAdapterWithManifest(&h1, weights, null, 0));
+    try testing.expect(hashAdapterWithManifest(&h2, weights, 1.0, 0));
+    try testing.expectEqual(h1.final(), h2.final());
+    const id1 = try registerRuntimeAdapter(weights, null, 0, weights);
+    defer releaseRuntimeRegistration(id1);
+    const id2 = try registerRuntimeAdapter(weights, 1.0, 0, weights);
+    defer releaseRuntimeRegistration(id2);
+    try testing.expectEqual(id1, id2);
 }

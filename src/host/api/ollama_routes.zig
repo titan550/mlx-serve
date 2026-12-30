@@ -54,6 +54,19 @@ pub fn sendOllamaError(allocator: std.mem.Allocator, stream: *Conn, status: []co
     try sendResponse(stream, status, "application/json", out.written());
 }
 
+/// Ollama's error shape with the named adapter/cache refusal reason beside `error`.
+pub fn sendOllamaErrorWithReason(allocator: std.mem.Allocator, stream: *Conn, status: []const u8, message: []const u8, reason: ?[]const u8) !void {
+    const r = reason orelse return sendOllamaError(allocator, stream, status, message);
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    try out.writer.writeAll("{\"error\":");
+    try ollama_mod.writeJsonString(&out.writer, message);
+    try out.writer.writeAll(",\"reason\":");
+    try ollama_mod.writeJsonString(&out.writer, r);
+    try out.writer.writeAll("}");
+    try sendResponse(stream, status, "application/json", out.written());
+}
+
 /// /api/* endpoints that must not trigger a model load. Returns true when
 /// the request was fully handled.
 pub fn handleOllamaEarly(allocator: std.mem.Allocator, stream: *Conn, method: []const u8, path: []const u8, body: []const u8) !bool {
@@ -403,7 +416,7 @@ fn handleOllamaPull(allocator: std.mem.Allocator, stream: *Conn, body: []const u
 
 pub fn handleOllamaChat(allocator: std.mem.Allocator, stream: *Conn, body: []const u8, lm: *LoadedModel) !void {
     if (ablation.bodyNamesAblation(allocator, body)) {
-        try sendOllamaError(allocator, stream, "400 Bad Request", "ablation is served on /v1/chat/completions and /v1/completions only");
+        try sendOllamaError(allocator, stream, "400 Bad Request", "the raw ablation request field was removed; select an ablation package with adapters");
         return;
     }
     var tr = ollama_mod.translateChatRequest(allocator, body) catch |err| switch (err) {
@@ -435,7 +448,7 @@ pub fn handleOllamaChat(allocator: std.mem.Allocator, stream: *Conn, body: []con
 
 pub fn handleOllamaGenerate(allocator: std.mem.Allocator, stream: *Conn, body: []const u8, lm: *LoadedModel) !void {
     if (ablation.bodyNamesAblation(allocator, body)) {
-        try sendOllamaError(allocator, stream, "400 Bad Request", "ablation is served on /v1/chat/completions and /v1/completions only");
+        try sendOllamaError(allocator, stream, "400 Bad Request", "the raw ablation request field was removed; select an ablation package with adapters");
         return;
     }
     var tr = ollama_mod.translateGenerateRequest(allocator, body) catch |err| switch (err) {

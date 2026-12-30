@@ -30,6 +30,9 @@ const computeMaxSafeContext = @import("admission.zig").computeMaxSafeContext;
 const sendResponse = @import("../http/respond.zig").sendResponse;
 const jsonEscape = @import("format.zig").jsonEscape;
 const lora_stack = @import("../../sdk/weights/lora.zig");
+const adapters_stack = @import("../../sdk/weights/adapters.zig");
+const formats = @import("../../sdk/decision/formats.zig");
+const base_pin = @import("../../sdk/weights/base_pin.zig");
 const glp_stack = @import("../../sdk/weights/glp.zig");
 const generation_settings = @import("generation_settings.zig");
 const sampling = @import("sampling.zig");
@@ -155,6 +158,8 @@ const PropsSettings = struct {
     /// `--timeout` in seconds (0 = no timeout).
     request_timeout_sec: u32 = 300,
     sampling_defaults: SamplingDefaults = .{},
+    /// Model-scoped reuse-stale: an adapter's cached K/V may be read from another identity's entries (LOSSY).
+    kv_reuse_stale: bool = false,
 };
 
 const PropsEngine = @import("../engines/served.zig").Kind;
@@ -268,6 +273,7 @@ pub fn mlxPropsSettingsWithProfile(lm: *LoadedModel, gen: generation_settings.Pr
     out.mtp_adaptive = true;
     out.drafter = if (lm.dflash != null) "dflash" else if (lm.drafter != null) "assistant" else "none";
     out.sampling_defaults = resolveSamplingDefaults(gen, config);
+    out.kv_reuse_stale = config.kv_reuse_stale_override orelse false;
     return out;
 }
 
@@ -310,10 +316,11 @@ pub fn settingsPropsJson(allocator: std.mem.Allocator, st: PropsSettings) ![]u8 
         try fmtOptU32(&tk_buf, st.sampling_defaults.top_k),
         st.sampling_defaults.max_tokens,
     });
-    return std.fmt.allocPrint(allocator, ",\"settings\":{{\"version\":\"{s}\",\"engine\":\"{s}\",\"kv_quant\":\"{s}\",\"kv_attn_mode\":\"{s}\",\"decode_attn_quant\":{},\"prefill_chunk\":{d},\"mtp\":{s},\"drafter\":\"{s}\",\"pld\":{{\"default_on\":{},\"draft_len\":{d},\"key_len\":{d}}},\"max_concurrent\":{d},\"prefill_decode_share\":{d:.2},\"ctx_size\":{d},\"request_timeout_sec\":{d},\"sampling_defaults\":{s},\"prefix_cache\":{{\"ram_enabled\":{},\"mem_bytes\":{d},\"disk_bytes\":{d}}}}}", .{
+    return std.fmt.allocPrint(allocator, ",\"settings\":{{\"version\":\"{s}\",\"engine\":\"{s}\",\"kv_quant\":\"{s}\",\"kv_attn_mode\":\"{s}\",\"kv_reuse_stale\":{},\"decode_attn_quant\":{},\"prefill_chunk\":{d},\"mtp\":{s},\"drafter\":\"{s}\",\"pld\":{{\"default_on\":{},\"draft_len\":{d},\"key_len\":{d}}},\"max_concurrent\":{d},\"prefill_decode_share\":{d:.2},\"ctx_size\":{d},\"request_timeout_sec\":{d},\"sampling_defaults\":{s},\"prefix_cache\":{{\"ram_enabled\":{},\"mem_bytes\":{d},\"disk_bytes\":{d}}}}}", .{
         build_options.version,     st.engine,
         st.kv_quant,               @tagName(st.kv_attn_mode),
-        st.decode_attn_quant,      st.prefill_chunk,
+        st.kv_reuse_stale,         st.decode_attn_quant,
+        st.prefill_chunk,
         mtp_json,                  st.drafter,
         st.pld.enable,             st.pld.draft_len,
         st.pld.key_len,            st.max_concurrent,
@@ -379,6 +386,88 @@ pub fn loraPropsJson(allocator: std.mem.Allocator, adapters: []const lora_stack.
     return out.toOwnedSlice(allocator);
 }
 
+fn configDigestsJson(allocator: std.mem.Allocator, io: std.Io, lm: *LoadedModel) ![]u8 {
+    const raw = @import("ablation.zig").modelDigest(io, lm) orelse return allocator.dupe(u8, "");
+    const eff = @import("ablation.zig").effectiveModelDigest(io, allocator, lm) orelse return allocator.dupe(u8, "");
+    return std.fmt.allocPrint(allocator, ",\"effective_config_sha256\":\"{s}\",\"raw_config_sha256\":\"{s}\"", .{ eff, raw });
+}
+
+/// The installed named adapter packages under the adapter root: name, parts and resolved settings, never a path.
+pub fn adaptersPropsJson(allocator: std.mem.Allocator, io: std.Io) ![]u8 {
+    const entries = adapters_stack.catalog(allocator, io) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => &[_]adapters_stack.CatalogEntry{},
+    };
+    defer adapters_stack.freeCatalog(allocator, entries);
+    return adaptersPropsJsonFor(allocator, entries);
+}
+
+/// Render the catalog projection for `entries` (the test seam).
+fn adaptersPropsJsonFor(allocator: std.mem.Allocator, entries: []const adapters_stack.CatalogEntry) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, ",\"adapters\":[");
+    for (entries, 0..) |e, i| {
+        if (i > 0) try out.append(allocator, ',');
+        const name = try jsonEscape(allocator, e.name);
+        defer allocator.free(name);
+        try out.print(allocator, "{{\"name\":{s},\"kind\":\"package\",\"parts\":[", .{name});
+        var first = true;
+        for ([_]struct { on: bool, name: []const u8 }{
+            .{ .on = e.has_lora, .name = "lora" },
+            .{ .on = e.has_ablation, .name = "ablation" },
+            .{ .on = e.has_decision_head, .name = "decision_head" },
+        }) |part| {
+            if (!part.on) continue;
+            if (!first) try out.append(allocator, ',');
+            try out.print(allocator, "\"{s}\"", .{part.name});
+            first = false;
+        }
+        try out.appendSlice(allocator, "],\"settings\":{");
+        var first_setting = true;
+        if (e.has_lora) {
+            try out.appendSlice(allocator, "\"lora\":{\"scale\":");
+            // A package lora's resolved default is 1.0 (the manifest may omit defaults.scale).
+            if (e.lora_scale) |s| try out.print(allocator, "{d}", .{s}) else try out.appendSlice(allocator, "1.0");
+            try out.append(allocator, '}');
+            first_setting = false;
+        }
+        if (e.has_ablation) {
+            if (!first_setting) try out.append(allocator, ',');
+            try out.print(allocator, "\"ablation\":{{\"strength\":{d},\"max_strength\":{d}}}", .{ e.ablation_strength orelse 1.0, e.ablation_max_strength orelse 30.0 });
+            first_setting = false;
+        }
+        if (e.has_decision_head) {
+            if (!first_setting) try out.append(allocator, ',');
+            try out.print(allocator, "\"decision_head\":{{\"prompt\":\"{s}\",\"max_length\":{d},\"batch_window_us\":{d},\"format\":\"{s}\"}}", .{ e.head_prompt orelse formats.prompt_default, e.head_max_length orelse 16384, e.head_batch_window_us orelse 2000, e.head_format orelse formats.head_format_default });
+            first_setting = false;
+        }
+        try out.append(allocator, '}');
+        if (e.description) |d| {
+            const desc = try jsonEscape(allocator, d);
+            defer allocator.free(desc);
+            try out.print(allocator, ",\"description\":{s}", .{desc});
+        }
+        try out.appendSlice(allocator, ",\"pinned\":true}");
+    }
+    try out.appendSlice(allocator, "]");
+    return out.toOwnedSlice(allocator);
+}
+
+test "adaptersPropsJsonFor: package parts and settings" {
+    const a = std.testing.allocator;
+    const entries = [_]adapters_stack.CatalogEntry{
+        .{ .name = @constCast("pkg"), .description = @constCast("Example adapter"), .has_lora = true, .has_ablation = true, .has_decision_head = true, .lora_scale = null, .ablation_strength = 0.7, .ablation_max_strength = 2.0, .head_prompt = @constCast(formats.prompt_default), .head_max_length = 8192, .head_batch_window_us = 3000, .head_format = @constCast(formats.head_format_default) },
+    };
+    const json = try adaptersPropsJsonFor(a, &entries);
+    defer a.free(json);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"kind\":\"package\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"parts\":[\"lora\",\"ablation\",\"decision_head\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"lora\":{\"scale\":1.0}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"pinned\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"lora\",\"defaults\"") == null);
+}
+
 /// The loaded model's GLP control vector (its launch flag or saved setting): the file's name, the layers it steers and
 /// the alpha, never a path. Empty when nothing armed it.
 pub fn glpPropsJson(allocator: std.mem.Allocator, armed: ?glp_stack.Armed) ![]u8 {
@@ -436,10 +525,15 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
     defer if (glp_armed) |armed| glp_stack.releaseVector(armed.vector);
     const glp_json = try glpPropsJson(allocator, glp_armed);
     defer allocator.free(glp_json);
+    const adapters_json = try adaptersPropsJson(allocator, stream.io);
+    defer allocator.free(adapters_json);
+    // Pin verification surface: the effective and raw config digests (omitted on a configless model).
+    const digests_json = try configDigestsJson(allocator, stream.io, lm);
+    defer allocator.free(digests_json);
     const ct_enabled = http_server.g_cache_transfer.enabled();
     const cache_transfer_json = try cacheTransferPropsJson(allocator, ct_enabled, ct_enabled and cache_rdma.isAvailable());
     defer allocator.free(cache_transfer_json);
-    const extra_json = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}{s}{s},\"server_version\":\"{s}\",\"plugins\":{s},\"registry_generation\":{d}", .{ engine_json, batching_json, settings_json, cluster_json, cache_transfer_json, glp_json, build_options.version, plugins_json, registryGeneration() });
+    const extra_json = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}{s}{s}{s}{s},\"server_version\":\"{s}\",\"plugins\":{s},\"registry_generation\":{d}", .{ engine_json, batching_json, settings_json, cluster_json, cache_transfer_json, glp_json, adapters_json, digests_json, build_options.version, plugins_json, registryGeneration() });
     defer allocator.free(extra_json);
 
     const kv_cache_mem: u64 = if (http_server.launch().global_scheduler) |sch|
@@ -479,12 +573,13 @@ fn renderPropsNoModelBody(
     settings_json: []const u8,
     cluster_json: []const u8,
     cache_transfer_json: []const u8,
+    adapters_json: []const u8,
     plugins_json: []const u8,
     reg_gen: u64,
 ) ![]u8 {
     return std.fmt.allocPrint(allocator,
-        \\{{"total_slots":1,"memory":{{"active_bytes":{d},"peak_bytes":{d},"available_bytes":{d},"max_safe_context":0,"weights_bytes":{d}}},"batching":{{"supported":false,"reason":"no_model","max_group":{d}}}{s}{s}{s},"server_version":"{s}","plugins":{s},"registry_generation":{d}}}
-    , .{ active_mem, peak_mem, available_mem, weights_mem, scheduler_mod.MAX_BATCH_GROUP, settings_json, cluster_json, cache_transfer_json, build_options.version, plugins_json, reg_gen });
+        \\{{"total_slots":1,"memory":{{"active_bytes":{d},"peak_bytes":{d},"available_bytes":{d},"max_safe_context":0,"weights_bytes":{d}}},"batching":{{"supported":false,"reason":"no_model","max_group":{d}}}{s}{s}{s}{s},"server_version":"{s}","plugins":{s},"registry_generation":{d}}}
+    , .{ active_mem, peak_mem, available_mem, weights_mem, scheduler_mod.MAX_BATCH_GROUP, settings_json, cluster_json, cache_transfer_json, adapters_json, build_options.version, plugins_json, reg_gen });
 }
 
 /// `/props` for a boot with no default chat model (headless serving).
@@ -503,6 +598,8 @@ pub fn handlePropsNoModel(allocator: std.mem.Allocator, stream: *Conn) !void {
     defer allocator.free(cluster_json);
     const plugins_json = try plugin_loader.processStatusJson(allocator, auth.peerIsLoopback(stream));
     defer allocator.free(plugins_json);
+    const adapters_json = try adaptersPropsJson(allocator, stream.io);
+    defer allocator.free(adapters_json);
     const ct_enabled = http_server.g_cache_transfer.enabled();
     const cache_transfer_json = try cacheTransferPropsJson(allocator, ct_enabled, ct_enabled and cache_rdma.isAvailable());
     defer allocator.free(cache_transfer_json);
@@ -515,6 +612,7 @@ pub fn handlePropsNoModel(allocator: std.mem.Allocator, stream: *Conn) !void {
         settings_json,
         cluster_json,
         cache_transfer_json,
+        adapters_json,
         plugins_json,
         registryGeneration(),
     );
@@ -873,7 +971,7 @@ test "settingsPropsJson emits launch ctx_size, request_timeout_sec, and sampling
     });
     defer testing.allocator.free(frag);
 
-    const body = try renderPropsNoModelBody(testing.allocator, 10, 20, 30, 40, frag, "", ",\"cache_transfer\":{\"enabled\":false,\"http\":false,\"rdma\":false}", "[]", 7);
+    const body = try renderPropsNoModelBody(testing.allocator, 10, 20, 30, 40, frag, "", ",\"cache_transfer\":{\"enabled\":false,\"http\":false,\"rdma\":false}", ",\"adapters\":[]", "[]", 7);
     defer testing.allocator.free(body);
 
     var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
@@ -975,4 +1073,44 @@ test "mlxPropsSettingsWithProfile overrides no-model defaults with loaded model 
     try testing.expectApproxEqAbs(@as(f32, 0.5), loaded.sampling_defaults.thinking_temperature.?, 1e-4);
     try testing.expectApproxEqAbs(@as(f32, 0.85), loaded.sampling_defaults.top_p.?, 1e-4);
     try testing.expectEqual(@as(?u32, 30), loaded.sampling_defaults.top_k);
+    try testing.expect(!loaded.kv_reuse_stale);
+    mc.kv_reuse_stale_override = true;
+    const reuse = mlxPropsSettingsWithProfile(&lm, profile);
+    try testing.expect(reuse.kv_reuse_stale);
+    const frag = try settingsPropsJson(testing.allocator, reuse);
+    defer testing.allocator.free(frag);
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, frag[",\"settings\":".len..], .{});
+    defer parsed.deinit();
+    try testing.expect(parsed.value.object.get("kv_reuse_stale").?.bool);
+}
+
+test "props: the adapter catalog lists names, kinds and defaults without paths" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    const base_z = try testing.allocator.dupeSentinel(u8, base, 0);
+    defer testing.allocator.free(base_z);
+    const over = env.override(.MLX_SERVE_ADAPTERS_DIR, base_z.ptr);
+    defer over.restore();
+    const alpha = try std.fs.path.join(testing.allocator, &.{ base, "alpha" });
+    defer testing.allocator.free(alpha);
+    try std.Io.Dir.cwd().createDirPath(testing.io, alpha);
+    try adapters_stack.writeTestLoraDir(testing.allocator, alpha, "{\"format\":\"adapter-package\",\"version\":1,\"base\":{\"config_sha256\":\"" ++ adapters_stack.test_pin ++ "\"},\"parts\":{\"lora\":{\"dir\":\".\",\"defaults\":{\"scale\":0.5}}}}");
+    const frag = try adaptersPropsJson(a, testing.io);
+    const body = try std.fmt.allocPrint(a, "{{\"x\":1{s}}}", .{frag});
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+    const arr = parsed.value.object.get("adapters").?.array.items;
+    try testing.expectEqual(@as(usize, 1), arr.len);
+    const entry = arr[0].object;
+    try testing.expectEqualStrings("alpha", entry.get("name").?.string);
+    try testing.expectEqualStrings("package", entry.get("kind").?.string);
+    try testing.expectEqualStrings("lora", entry.get("parts").?.array.items[0].string);
+    try testing.expectApproxEqAbs(@as(f64, 0.5), entry.get("settings").?.object.get("lora").?.object.get("scale").?.float, 1e-6);
+    try testing.expect(entry.get("pinned").?.bool);
+    try testing.expect(entry.get("path") == null);
+    try testing.expect(std.mem.indexOf(u8, body, base) == null);
 }

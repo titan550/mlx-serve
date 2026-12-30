@@ -23,6 +23,8 @@ pub const MAX_SLOTS: usize = plugin_driver.max_native_group;
 
 /// Whether `slot` ticks rounds of a served drafter that keeps a verify open a slot.
 pub fn slotGroupable(slot: *const Slot) bool {
+    // A per-request adapter row runs its own active trunk; keep shared native groups base-only.
+    if (@import("wiring.zig").perRequestAdapter(slot)) return false;
     if (!env.notOff(.MLX_SERVE_NATIVE_GROUPS)) return false;
     const gen = if (slot.legacy_gen) |*g| g else return false;
     if (gen.spec_disabled_runtime or slotSpecMode(slot, gen) != .dspark) return false;

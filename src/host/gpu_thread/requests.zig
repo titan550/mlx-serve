@@ -139,18 +139,77 @@ pub const GenRequest = struct {
     /// This job's own MLX peak when the request moves it (a 1536 cascade peaks 12 GB above a 1024 one);
     /// 0 bills the model's resident estimate.
     peak_bytes: u64 = 0,
+    /// A cold decision head's file bytes inside `peak_bytes`: a merged pass loads the head once, so the
+    /// merge-level reserve adds this once instead of once per job.
+    head_bytes: u64 = 0,
+    /// The selected head's raw file bytes (config + weights): the reserve fallback when a warm slot was
+    /// freed between submit and run, so it never bills the model-level head instead.
+    head_file_bytes: u64 = 0,
+    /// The selected head directory's hash: a model can keep a model-level head and an adapter head warm,
+    /// so the cold/warm bill names the selected head.
+    head_dir_hash: u64 = 0,
+    /// The selected head files' (mtime, size) stamp: an in-place config edit makes the slot cold again.
+    head_stamp_key: u64 = 0,
+    /// The selected head dir (borrowed for the request's life): the runner re-stats it at run so a
+    /// config edit between submit and run reserves the reload.
+    head_dir: []const u8 = "",
+    /// A text-trunk decision job: its head is the host's joint head (`head_bytes`), not a plugin's own.
+    decision_head: bool = false,
     done: bool = false,
     done_mu: std.Io.Mutex = .init,
     done_cond: std.Io.Condition = .init,
 };
 
+/// The exact composite decision merge key (design doc §Decisions and the paired head): compared field-wise in the
+/// merge predicate; a `key` hash alone is only a fast pre-reject, never the equality test. A folded
+/// adapter never merges.
+pub const DecisionMergeKey = struct {
+    model_fingerprint: u64 = 0,
+    adapter_identity: u64 = 0,
+    /// The head files' stamp (mtime, size): the content-hash slot key is deferred (tracked); the field
+    /// is a stamp, not a content hash, and byte-identical heads in different dirs do not merge yet.
+    head_stamp_key: u64 = 0,
+    head_dir_hash: u64 = 0,
+    head_format: u8 = 0,
+    /// The head's origin (model/package/launch): a package and a model-level head resolving to the same
+    /// dir/stamp/format must not merge, because load errors are mapped by the batch's origin.
+    head_origin: u8 = 0,
+    stream_ctx: ?*anyopaque = null,
+    prompt_flavor: u8 = 0,
+    budget: usize = 0,
+    batch_window_us: u32 = 0,
+    adapter_folded: bool = false,
+
+    /// Field-wise equality: Zig has no struct `==`, and every field is part of the identity.
+    pub fn eql(a: DecisionMergeKey, b: DecisionMergeKey) bool {
+        return a.model_fingerprint == b.model_fingerprint and
+            a.adapter_identity == b.adapter_identity and
+            a.head_stamp_key == b.head_stamp_key and
+            a.head_dir_hash == b.head_dir_hash and
+            a.head_format == b.head_format and
+            a.head_origin == b.head_origin and
+            a.stream_ctx == b.stream_ctx and
+            a.prompt_flavor == b.prompt_flavor and
+            a.budget == b.budget and
+            a.batch_window_us == b.batch_window_us and
+            a.adapter_folded == b.adapter_folded;
+    }
+};
+
 pub const Merge = struct {
     run_many: *const fn (ctxs: []const *anyopaque) void,
+    /// Requests with different keys (decision adapter ids) never share a merged pass.
+    key: u64 = 0,
+    /// The exact composite key compared alongside `key`; two jobs merge only when every field agrees.
+    decision_key: DecisionMergeKey = .{},
     /// This job's share of `MAX_MERGED_WEIGHT` (its question count, at least 1).
     weight: usize,
     /// How long the inference thread waits for more jobs to merge; 0 merges
     /// only the jobs already queued.
     window_us: u32 = 0,
+    /// The merged pass runs every job in one batched prefill (text-trunk decisions); false runs them in
+    /// sequence (a media decision plugin), so their peaks never coexist.
+    batched: bool = false,
 };
 
 /// Bound on the work merged into one pass, so one tick cannot hold the
@@ -169,7 +228,12 @@ pub fn takeMergeable(queue: *std.ArrayList(*GenRequest), batch: []*GenRequest, n
     while (count < batch.len and queue.items.len > 0) {
         const next = queue.items[0];
         const nm = next.merge orelse break;
-        if (next.model != batch[0].model or nm.run_many != m.run_many or weight + nm.weight > MAX_MERGED_WEIGHT) break;
+        // A different wait window never merges (it waits its own window alone, never clamped to this one),
+        // the composite decision key must agree field-wise (a hash collision must not merge heads), and a
+        // folded adapter's rows are serial single-request: a folded job never merges, even with a twin.
+        if (next.model != batch[0].model or nm.run_many != m.run_many or nm.key != m.key or
+            !nm.decision_key.eql(m.decision_key) or nm.decision_key.adapter_folded or m.decision_key.adapter_folded or
+            nm.window_us != m.window_us or weight + nm.weight > MAX_MERGED_WEIGHT) break;
         weight += nm.weight;
         batch[count] = queue.orderedRemove(0);
         count += 1;
@@ -246,6 +310,65 @@ test "takeMergeable: merges the contiguous run of same-model decision jobs withi
     batch[0] = &media;
     try q.append(a, &r[1]);
     try testing.expectEqual(@as(usize, 1), takeMergeable(&q, &batch, 1));
+
+    // Different adapter keys never merge, even on the same model and runner.
+    var keyed_a = dec.req(&dummy, m1, 1, noop.many);
+    keyed_a.merge.?.key = 3;
+    var keyed_b = dec.req(&dummy, m1, 1, noop.many);
+    keyed_b.merge.?.key = 7;
+    q.clearRetainingCapacity();
+    try q.append(a, &keyed_b);
+    batch[0] = &keyed_a;
+    try testing.expectEqual(@as(usize, 1), takeMergeable(&q, &batch, 1));
+
+    // A same-key candidate merges: the seed plus one (the control the mismatched case needs).
+    var keyed_c = dec.req(&dummy, m1, 1, noop.many);
+    keyed_c.merge.?.key = 3;
+    q.clearRetainingCapacity();
+    try q.append(a, &keyed_c);
+    batch[0] = &keyed_a;
+    try testing.expectEqual(@as(usize, 2), takeMergeable(&q, &batch, 1));
+
+    // A different wait window never merges: the unmatched job waits its own window alone.
+    var win_a = dec.req(&dummy, m1, 1, noop.many);
+    win_a.merge.?.key = 3;
+    win_a.merge.?.window_us = 2000;
+    var win_b = dec.req(&dummy, m1, 1, noop.many);
+    win_b.merge.?.key = 3;
+    win_b.merge.?.window_us = 5000;
+    q.clearRetainingCapacity();
+    try q.append(a, &win_b);
+    batch[0] = &win_a;
+    try testing.expectEqual(@as(usize, 1), takeMergeable(&q, &batch, 1));
+
+    // A folded adapter's rows are serial single-request: it never merges, even with an identical twin.
+    var folded_a = dec.req(&dummy, m1, 1, noop.many);
+    folded_a.merge.?.key = 3;
+    folded_a.merge.?.decision_key.adapter_folded = true;
+    var folded_b = dec.req(&dummy, m1, 1, noop.many);
+    folded_b.merge.?.key = 3;
+    folded_b.merge.?.decision_key.adapter_folded = true;
+    q.clearRetainingCapacity();
+    try q.append(a, &folded_b);
+    batch[0] = &folded_a;
+    try testing.expectEqual(@as(usize, 1), takeMergeable(&q, &batch, 1));
+}
+
+test "DecisionMergeKey.eql: every field separates a merge" {
+    const base = DecisionMergeKey{ .model_fingerprint = 1, .adapter_identity = 2, .head_stamp_key = 3, .head_dir_hash = 4, .head_format = 0, .head_origin = 0, .stream_ctx = @ptrFromInt(0x1000), .prompt_flavor = 0, .budget = 4096, .batch_window_us = 2000, .adapter_folded = false };
+    try testing.expect(base.eql(base));
+    var other = base;
+    other.budget = 8192;
+    try testing.expect(!base.eql(other));
+    other = base;
+    other.adapter_folded = true;
+    try testing.expect(!base.eql(other));
+    other = base;
+    other.head_format = 1;
+    try testing.expect(!base.eql(other));
+    other = base;
+    other.stream_ctx = @ptrFromInt(0x2000);
+    try testing.expect(!base.eql(other));
 }
 
 /// Phase A4: pixel data for a single image, decoded by the connection

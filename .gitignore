@@ -24,6 +24,11 @@ zig-out/
 # leaving lib/mlx pointing at itself. Ignore both spellings.
 /lib/llama
 
+# Fork-local artifacts (fork/local branch): a build shim, a sibling-worktree symlink and notes
+/.build-bin
+/lib/llama.forkmain-link
+/local/
+
 # Sushi's engine dylib, staged by scripts/fetch-sushi.sh (not vendored)
 /lib/sushi/
 /lib/sushi

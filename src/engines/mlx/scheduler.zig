@@ -1115,10 +1115,171 @@ pub fn loadErrorName(self: *Scheduler, alloc: std.mem.Allocator, id_or_empty: []
     return self.registry.loadErrorNameDupe(alloc, id_or_empty);
 }
 
-/// Run a media-generation job on the inference thread. Posts `req` to the
-/// gen queue and blocks the calling (connection) thread until the
-/// inference thread has run the job body to completion. The job writes its
-/// own HTTP/SSE response to the connection; this just synchronizes.
+/// How many times a decision prefill waits (50 ms each) for a memory hold to clear.
+const DECISION_HOLD_RETRIES: usize = 40;
+
+fn decisionSlot(self: *Scheduler, ids: []const u32, cfg: *const model_mod.ModelConfig, lm: *model_registry_mod.LoadedModel, adapter_id: u64, adapter_base_epoch: ?u64) !*Slot {
+    const params: SubmitParams = .{ .prompt_ids = ids, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 0, .model = lm, .adapter_id = adapter_id, .adapter_base_epoch = adapter_base_epoch };
+    const slot = try Slot.init(self.allocator, self.io, cfg, params, self.kv_quant_config);
+    slot.capture_hidden = true;
+    const pending = @import("admission/pending.zig");
+    if (pending.slotHoldsForMemory(self, slot)) {
+        pending.releasePromise(self, slot);
+        @import("finish.zig").releasePluginSlot(slot);
+        slot.deinit();
+        return error.PrefillHeldForMemory;
+    }
+    return slot;
+}
+
+/// The captured decision hidden: the post-mixer final hidden (`decision_final`).
+fn decisionCapture(slot: *Slot) ?mlx.mlx_array {
+    if (slot.decision_final.ctx != null) return slot.decision_final;
+    return null;
+}
+
+/// The end of the batch starting at `at`: prompts pack greedily by adapter id, tail cap and token budget.
+fn decisionBatchEnd(prompts: []const @import("../../host/engines/mlx.zig").DecisionPrompt, at: usize, max_rows: usize, max_tail: usize, budget: usize, can_group: bool) usize {
+    if (at >= prompts.len) return at;
+    const first = prompts[at];
+    var end = at + 1;
+    var tokens: usize = first.ids.len;
+    // The budget bounds the packed TAIL: a first prompt over it still prefills alone, with the model's chunking.
+    if (can_group and first.ids.len <= max_tail) {
+        while (end < prompts.len and end - at < max_rows) {
+            const p = prompts[end];
+            if (p.adapter_id != first.adapter_id or p.adapter_base_epoch != first.adapter_base_epoch or p.ids.len > max_tail) break;
+            const add = p.ids.len;
+            if (tokens > 0 and tokens + add > budget) break;
+            tokens += add;
+            end += 1;
+        }
+    }
+    return end;
+}
+
+/// Prefill N decision prompts, packing queued prompts greedily by adapter and actual prompt tokens into
+/// batched forwards where the arch supports them (`prefill_rows.Group`). Each `out` receives its prompt's
+/// captured hidden; a lone or oversized prompt prefills with the model's normal chunking.
+pub fn runDecisionPrefills(self: *Scheduler, prompts: []const @import("../../host/engines/mlx.zig").DecisionPrompt, cfg: *const model_mod.ModelConfig, lm: *model_registry_mod.LoadedModel) !void {
+    if (prompts.len == 0) return;
+    const prefill_rows_mod = @import("batched/prefill_rows.zig");
+    const xfm = lm.transformer orelse return error.DecisionTrunkMissing;
+    const max_rows = @import("batched/layered.zig").MAX_BATCH_ROWS;
+    const budget = prefill_rows_mod.GROUP_MAX_TOKENS;
+    const can_group = prefill_rows_mod.groupKind(xfm) != .unsupported;
+    const max_tail = prefill_rows_mod.GROUP_MAX_TAIL;
+    var at: usize = 0;
+    while (at < prompts.len) {
+        const end = decisionBatchEnd(prompts, at, max_rows, max_tail, budget, can_group);
+        const batch = prompts[at..end];
+        if (batch.len == 1 and batch[0].ids.len > max_tail) {
+            log.info("[decision] prompt of {d} tokens prefills serially (grouped prefill unavailable or past the tail)\n", .{batch[0].ids.len});
+        }
+        at = end;
+        if (batch.len > 1) {
+            try runDecisionPrefillBatch(self, batch, cfg, lm);
+            continue;
+        }
+        for (batch) |p| {
+            // A memory hold is transient: wait for the tick that frees it, bounded, instead of failing the request.
+            var slot: *Slot = undefined;
+            var attempt: usize = 0;
+            while (true) : (attempt += 1) {
+                slot = decisionSlot(self, p.ids, cfg, lm, p.adapter_id, p.adapter_base_epoch) catch |e| switch (e) {
+                    error.PrefillHeldForMemory => {
+                        if (attempt >= DECISION_HOLD_RETRIES) return e;
+                        try self.io.sleep(.fromMilliseconds(50), .awake);
+                        continue;
+                    },
+                    else => return e,
+                };
+                break;
+            }
+            defer slot.deinit();
+            defer @import("finish.zig").releasePluginSlot(slot);
+            defer @import("admission/pending.zig").releasePromise(self, slot);
+            try @import("prefill.zig").runPrefill(self, slot);
+            const cap = decisionCapture(slot) orelse return error.DecisionCaptureMissing;
+            _ = mlx.mlx_array_set(p.out, cap);
+        }
+    }
+}
+
+const DecisionYield = struct {
+    sch: *Scheduler,
+    budget: u8 = 8,
+
+    fn call(ctx: *anyopaque) void {
+        const y: *DecisionYield = @ptrCast(@alignCast(ctx));
+        if (y.budget == 0) return;
+        y.budget -= 1;
+        _ = @import("prefill_interleave.zig").interleaveDecodeTick(y.sch);
+    }
+};
+
+const DecisionBatchRun = struct {
+    sch: *Scheduler,
+    slots: []*Slot,
+    next: usize = 0,
+    failed: ?anyerror = null,
+
+    fn resume_(p: *anyopaque) void {
+        @as(*DecisionBatchRun, @ptrCast(@alignCast(p))).go();
+    }
+
+    fn go(r: *DecisionBatchRun) void {
+        while (r.next < r.slots.len) {
+            const s = r.slots[r.next];
+            r.next += 1;
+            @import("prefill.zig").runPrefill(r.sch, s) catch |e| {
+                if (r.failed == null) r.failed = e;
+            };
+        }
+    }
+};
+
+fn runDecisionPrefillBatch(self: *Scheduler, batch: []const @import("../../host/engines/mlx.zig").DecisionPrompt, cfg: *const model_mod.ModelConfig, lm: *model_registry_mod.LoadedModel) !void {
+    const prefill_rows_mod = @import("batched/prefill_rows.zig");
+    const slots = try self.allocator.alloc(*Slot, batch.len);
+    var made: usize = 0;
+    defer {
+        for (slots[0..made]) |s| {
+            @import("admission/pending.zig").releasePromise(self, s);
+            @import("finish.zig").releasePluginSlot(s);
+            s.deinit();
+        }
+        self.allocator.free(slots);
+    }
+    for (batch, 0..) |p, k| {
+        slots[k] = try decisionSlot(self, p.ids, cfg, lm, p.adapter_id, p.adapter_base_epoch);
+        made = k + 1;
+    }
+    // The group forward runs before each slot's `runPrefill`, so wire the decision captures here: the joint
+    // forward fills the slot's post-mixer final, and `Row.take` fills the span captures.
+    for (slots) |s| {
+        s.ctx.capture_final_all = &s.decision_final;
+        s.ctx.capture_hidden_accumulate = true;
+        s.ctx.skip_lm_head = true;
+    }
+    var run = DecisionBatchRun{ .sch = self, .slots = slots };
+    var yield_state = DecisionYield{ .sch = self };
+    var group: prefill_rows_mod.Group = .{ .members = slots, .rest = DecisionBatchRun.resume_, .rest_ctx = &run, .yield = &DecisionYield.call, .yield_ctx = &yield_state };
+    defer group.deinit();
+    prefill_rows_mod.active = &group;
+    defer prefill_rows_mod.active = null;
+    run.go();
+    if (run.failed) |e| return e;
+    if (group.failed) |e| return e;
+    for (slots, batch) |slot, p| {
+        const cap = decisionCapture(slot) orelse return error.DecisionCaptureMissing;
+        _ = mlx.mlx_array_set(p.out, cap);
+    }
+}
+
+/// Run a media-generation job on the inference thread. Posts `req` to the gen queue and blocks the
+/// calling (connection) thread until the inference thread has run the job body to completion. The job
+/// writes its own HTTP/SSE response to the connection; this just synchronizes.
 pub fn runGeneration(self: *Scheduler, req: *GenRequest) !void {
     {
         self.queue_mu.lockUncancelable(self.io);
@@ -1333,15 +1494,22 @@ pub fn batchVerdict(self: *const Scheduler, slot: *const Slot) BatchVerdict {
     if (slot.legacy_gen != null and slot.legacy_gen.?.speech != null) return .speech;
     // Before `.spec_active`: every group round (batched, MTP, DSpark) forwards the trunk with plain rows only.
     if (slot.ctx.glp) return .glp;
+    // An ablated slot's writes are projected; the batched forward refuses it, so it decodes serially.
+    if (slot.ctx.ablation != null) return .ablation;
     if (!slotTicksRegular(slot)) return .spec_active;
     // A slot whose module-head release is armed but not landed still holds the head.
     if (slotReleasePending(slot)) return .head_release_pending;
     if (slot.sampling.constraint != null) return .grammar;
     if (slot.logprobs_n > 0) return .logprobs;
     if (slot.sampling.penalized()) return .penalty;
-    // A runtime adapter is one per forward (`Forward.adapter_id`): it never joins a group.
-    if (slot.ctx.adapter_id != 0) return .adapter;
+    // A runtime adapter joins a group only with slots carrying the same adapter id; the decode tick
+    // serializes a mixed adapter group unless the plugin serves per-row deltas, and `batchAdapter` asserts a
+    // uniform group.
     const cfg = slot.model.config orelse return .arch;
+    if (slot.ctx.adapter_id != 0) {
+        const per_request = if (cfg.plugin) |b| b.parsed.caps.lora_per_request else false;
+        if (!per_request) return .adapter;
+    }
     // A DeepSeek-V4.1 model under MLX_SERVE_DSV41_EXACT=solo decodes every request alone: a batched row's bits depend
     // on its company, and the mode promises each request its solo plain decode's tokens.
     if (slot.model.transformer) |t| if (@import("spec/dspark_group.zig").exactSolo(t)) return .arch;
@@ -1456,6 +1624,24 @@ test "a live MTP slot never ticks regular, an unarmed one always does" {
     try testing.expectEqual(SpecTickMode.regular, specTickMode(true, false, true, false, false, true, false, false));
 }
 
+test "decisionBatchEnd: packs by adapter, tail cap and token budget" {
+    const Prompt = @import("../../host/engines/mlx.zig").DecisionPrompt;
+    const ids = [_]u32{ 1, 2, 3 };
+    const prompts = [_]Prompt{
+        .{ .ids = &ids, .out = undefined, .adapter_id = 0 },
+        .{ .ids = &ids, .out = undefined, .adapter_id = 0 },
+        .{ .ids = &ids, .out = undefined, .adapter_id = 0 },
+        .{ .ids = &ids, .out = undefined, .adapter_id = 7 },
+    };
+    // Three same-adapter prompts pack; the fourth adapter starts its own batch.
+    try std.testing.expectEqual(@as(usize, 3), decisionBatchEnd(&prompts, 0, 4, 16, 64, true));
+    try std.testing.expectEqual(@as(usize, 4), decisionBatchEnd(&prompts, 3, 4, 16, 64, true));
+    // A budget of two prompts stops the third.
+    try std.testing.expectEqual(@as(usize, 2), decisionBatchEnd(&prompts, 0, 4, 16, 6, true));
+    // Grouping off: every prompt is alone.
+    try std.testing.expectEqual(@as(usize, 1), decisionBatchEnd(&prompts, 0, 4, 16, 64, false));
+}
+
 test "company: a slot on an engine beside MLX never batches, so it does not count" {
     var sch: Scheduler = undefined;
     sch.io = testing.io;
@@ -1565,6 +1751,7 @@ test "batchVerdict: a +glp slot decodes serial even with speculation armed, so n
     lm.engine = null;
     lm.transformer = null;
     lm.prefix_cache = null;
+    lm.config = null;
     var cfg: ModelConfig = .{};
     cfg.num_hidden_layers = 0;
     var params: SubmitParams = .{ .model = &lm, .prompt_ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 1 };
@@ -1578,4 +1765,26 @@ test "batchVerdict: a +glp slot decodes serial even with speculation armed, so n
     var sch: Scheduler = undefined;
     try testing.expectEqual(BatchVerdict.spec_active, batchVerdict(&sch, plain));
     try testing.expectEqual(BatchVerdict.glp, batchVerdict(&sch, steered));
+}
+
+test "batchVerdict: an ablated slot decodes serial, so no batched tick carries it" {
+    var lm: LoadedModel = undefined;
+    lm.engine = null;
+    lm.transformer = null;
+    lm.prefix_cache = null;
+    var cfg: ModelConfig = .{};
+    cfg.num_hidden_layers = 0;
+    cfg.plugin = null;
+    lm.config = &cfg;
+    const dir = [_]f32{ 1, 0 };
+    var params: SubmitParams = .{ .model = &lm, .prompt_ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 1 };
+    params.ablation = .{ .direction = &dir, .strength = 0.5, .key = 7 };
+    const ablated = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer ablated.deinit();
+    params.ablation = null;
+    const plain = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer plain.deinit();
+    var sch: Scheduler = undefined;
+    try testing.expectEqual(BatchVerdict.ablation, batchVerdict(&sch, ablated));
+    try testing.expectEqual(BatchVerdict.ok, batchVerdict(&sch, plain));
 }

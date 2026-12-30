@@ -55,6 +55,10 @@ pub const BatchVerdict = enum {
     adapter,
     /// The request names a `+glp` variant: steered and plain rows never share a forward.
     glp,
+    /// The request carries a directional ablation: its writes are projected, so it decodes alone.
+    ablation,
+    /// A batched group arrived with more than one adapter: the tick decodes each slot serially.
+    mixed_adapter,
 };
 
 /// Options for re-clamping the hot-cache budgets after residency changed.

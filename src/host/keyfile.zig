@@ -1,4 +1,4 @@
-//! Shared fail-closed secret-file reader (`--ablation-key-file`, `--api-key-file`): refuse, never fall back. One open
+//! Shared fail-closed secret-file reader (`--cache-transfer-key-file`, `--api-key-file`): refuse, never fall back. One open
 //! without following symlinks, every check on that descriptor, so the file checked is the file read; at most 4095
 //! bytes trimmed.
 
@@ -84,6 +84,28 @@ fn ownerMode(fd: std.c.fd_t) KeyError!struct { uid: u32, mode: u32, size: u64 } 
 /// Header values and key files exclude surrounding ASCII whitespace alike (RFC 9110 section 5.5).
 pub fn trim(s: []const u8) []const u8 {
     return std.mem.trim(u8, s, " \t\r\n");
+}
+
+/// The key file's sha256: a regular file the server's user owns, no group or other bits, at least 32 bytes trimmed.
+pub fn readKeyDigest(a: std.mem.Allocator, path: []const u8) (KeyError || error{TooShort})![32]u8 {
+    const key = try readTrimmedKey(a, path);
+    defer {
+        std.crypto.secureZero(u8, key);
+        a.free(key);
+    }
+    if (key.len < 32) return error.TooShort;
+    var d: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(key, &d, .{});
+    return d;
+}
+
+/// Whether `presented` is the key: sha256 digests compared in constant time, so neither length nor content leaks.
+/// Both sides are trimmed on purpose: a header value excludes surrounding whitespace (RFC 9110 section 5.5) and the
+/// key file's trailing newline is dropped at load, so `key` and `key\n` are one key.
+pub fn digestMatches(digest: [32]u8, presented: []const u8) bool {
+    var d: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(trim(presented), &d, .{});
+    return std.crypto.timing_safe.eql([32]u8, d, digest);
 }
 
 test "key file: mode, owner, trim and refusal rules" {

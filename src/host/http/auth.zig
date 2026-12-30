@@ -3,7 +3,6 @@
 const std = @import("std");
 const http_server = @import("server.zig");
 const log = @import("../../sdk/util/log.zig");
-const ablation = @import("../api/ablation.zig");
 const keyfile = @import("../keyfile.zig");
 
 const Conn = @import("conn.zig").Conn;
@@ -81,8 +80,8 @@ pub const CacheTransferLaunchError = error{
     CacheTransferKeyIsServingKey,
 };
 
-/// Resolves `--cache-transfer` / `--cache-transfer-key-file` at launch. A key file follows the same
-/// ownership and 0600 mode rules as `--ablation-key-file` and must not reuse `--api-key`.
+/// Resolves `--cache-transfer` / `--cache-transfer-key-file` at launch. A key file follows the shared
+/// ownership and 0600 mode rules and must not reuse `--api-key`.
 pub fn launchCacheTransfer(
     gpa: std.mem.Allocator,
     loopback_flag: bool,
@@ -90,14 +89,14 @@ pub fn launchCacheTransfer(
     serving_key: ?[]const u8,
 ) CacheTransferLaunchError!CacheTransferConfig {
     if (key_file) |path| {
-        const digest = ablation.readKey(gpa, path) catch |e| {
+        const digest = keyfile.readKeyDigest(gpa, path) catch |e| {
             log.err("[cache-transfer] key file {s} refused: {s}\n", .{ path, switch (e) {
                 error.TooShort => "the key must be at least 32 bytes",
                 else => |k| keyfile.reason(k),
             } });
             return error.CacheTransferKeyRefused;
         };
-        if (serving_key) |s| if (ablation.Set.digestMatches(digest, s)) {
+        if (serving_key) |s| if (keyfile.digestMatches(digest, s)) {
             log.err("[cache-transfer] --cache-transfer-key-file holds the serving key; cache transfer needs a key of its own\n", .{});
             return error.CacheTransferKeyIsServingKey;
         };
@@ -133,7 +132,7 @@ pub fn checkCacheTransferAuth(
             const auth_hdr = findHeaderValueCI(raw_headers, "authorization") orelse return .unauthorized;
             if (!std.mem.startsWith(u8, auth_hdr, "Bearer ")) return .unauthorized;
             const presented = std.mem.trim(u8, auth_hdr["Bearer ".len..], " \t");
-            if (!ablation.Set.digestMatches(digest, presented)) return .unauthorized;
+            if (!keyfile.digestMatches(digest, presented)) return .unauthorized;
             return .allowed;
         },
     }
@@ -497,5 +496,5 @@ test "launchCacheTransfer rejects a key file that reuses --api-key and accepts a
 
     const cfg = try launchCacheTransfer(a, false, path, "different-serving-key");
     try std.testing.expect(cfg == .key);
-    try std.testing.expect(ablation.Set.digestMatches(cfg.key, key));
+    try std.testing.expect(keyfile.digestMatches(cfg.key, key));
 }

@@ -148,7 +148,6 @@ pub const ModelConfig = struct {
     // Architecture identity
     model_type: []const u8 = "gemma3",
     weight_prefix: []const u8 = "language_model.model",
-
     // Core dimensions
     vocab_size: u32 = 262208,
     hidden_size: u32 = 3840,
@@ -532,6 +531,8 @@ pub const ModelConfig = struct {
     accel_declined: bool = false,
     /// LOSSY MXFP8 copy of a dense head; null = `--lm-head-mxfp8`, else the integrated-CUDA default.
     lm_head_mxfp8_override: ?bool = null,
+    /// LOSSY: reuse cached K/V written under another adapter identity (the model's `kv_reuse_stale` setting).
+    kv_reuse_stale_override: ?bool = null,
     /// The model's `ane` setting: serve it on the Neural Engine; null follows `--ane`.
     ane_override: ?bool = null,
     /// The model's `stream_experts` setting: its routed experts read from the pack into slot rows; null = resident.

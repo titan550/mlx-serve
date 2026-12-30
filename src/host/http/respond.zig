@@ -85,9 +85,9 @@ pub fn allowHeaders(comptime extra: []const u8) []const u8 {
 pub const ALLOW_HEADERS = allowHeaders("");
 
 /// What each SSE surface and every framed response (the OPTIONS preflight included) advertises.
-pub const SSE_ALLOW_HEADERS_DEFAULT = allowHeaders(", X-Ablation-Key");
+pub const SSE_ALLOW_HEADERS_DEFAULT = allowHeaders("");
 
-pub const SSE_ALLOW_HEADERS_ANTHROPIC = allowHeaders(", x-api-key, anthropic-version, X-Ablation-Key");
+pub const SSE_ALLOW_HEADERS_ANTHROPIC = allowHeaders(", x-api-key, anthropic-version");
 
 pub const UNAUTHORIZED_ALLOW_HEADERS = allowHeaders(", x-api-key");
 
@@ -201,10 +201,10 @@ fn logHttpBody(label: []const u8, body: []const u8) void {
 
 // ── tests ──
 
-test "a key header is allowed cross-origin only on the heads whose routes take it" {
+test "cross-origin allowed headers: x-api-key only on the Anthropic heads, priority everywhere" {
     try std.testing.expectEqualStrings("Content-Type, Authorization, X-MLX-Priority", ALLOW_HEADERS);
-    try std.testing.expectEqualStrings("Content-Type, Authorization, X-Ablation-Key, X-MLX-Priority", SSE_ALLOW_HEADERS_DEFAULT);
-    try std.testing.expectEqualStrings("Content-Type, Authorization, x-api-key, anthropic-version, X-Ablation-Key, X-MLX-Priority", SSE_ALLOW_HEADERS_ANTHROPIC);
+    try std.testing.expectEqualStrings("Content-Type, Authorization, X-MLX-Priority", SSE_ALLOW_HEADERS_DEFAULT);
+    try std.testing.expectEqualStrings("Content-Type, Authorization, x-api-key, anthropic-version, X-MLX-Priority", SSE_ALLOW_HEADERS_ANTHROPIC);
     try std.testing.expectEqualStrings("Content-Type, Authorization, x-api-key, X-MLX-Priority", UNAUTHORIZED_ALLOW_HEADERS);
 }
 

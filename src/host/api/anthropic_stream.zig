@@ -231,6 +231,10 @@ pub fn handleAnthropicStreaming(
         .mrope_delta = mrope.delta,
         .kv_quant_config = kv_quant_override,
         .adapter_id = stream.adapter_id,
+        .adapter_base_epoch = stream.adapter_base_epoch,
+        // The request's header opts in (LOSSY); Slot.init reads the model's own setting beside it.
+        .kv_reuse_stale_request = stream.cache_reuse_stale,
+        .cache_shared = stream.cache_namespace,
         .glp = stream.glp,
     });
     var ts = StreamingTokenStream.initFromStream(running.?.stream, stream_mode, eos_token_ids);

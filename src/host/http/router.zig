@@ -5,6 +5,10 @@ const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
 const startup_work = @import("../../sdk/util/startup_work.zig");
 const log = @import("../../sdk/util/log.zig");
+const env = @import("../../env.zig");
+const adapter_request_mod = @import("adapters_request.zig");
+const adapters_mod = @import("../../sdk/weights/adapters.zig");
+const base_pin = @import("../../sdk/weights/base_pin.zig");
 const media_mod = @import("../media_jobs/gen.zig");
 const instr = @import("../metrics/metrics.zig");
 const lan_mod = @import("../lan/lan.zig");
@@ -15,6 +19,8 @@ const model_queue = @import("model_queue.zig");
 const request_model = @import("../api/request_model.zig");
 
 const Conn = @import("conn.zig").Conn;
+const DecisionHead = @import("conn.zig").DecisionHead;
+const lora_w = @import("../../sdk/weights/lora.zig");
 const resolveRequestModelId = @import("../api/request_model.zig").resolveRequestModelId;
 const queryModel = @import("../api/request_model.zig").queryModel;
 const parseModelFromRequest = @import("../api/request_model.zig").parseModelFromRequest;
@@ -26,12 +32,14 @@ const readBody = @import("request.zig").readBody;
 const drainBody = @import("request.zig").drainBody;
 const REQUEST_READ_LIMIT_MS = @import("request.zig").REQUEST_READ_LIMIT_MS;
 const sendOllamaError = @import("../api/ollama_routes.zig").sendOllamaError;
+const sendOllamaErrorWithReason = @import("../api/ollama_routes.zig").sendOllamaErrorWithReason;
 const handleOllamaEarly = @import("../api/ollama_routes.zig").handleOllamaEarly;
 const handleOllamaChat = @import("../api/ollama_routes.zig").handleOllamaChat;
 const handleOllamaGenerate = @import("../api/ollama_routes.zig").handleOllamaGenerate;
 const handleOllamaEmbed = @import("../api/ollama_routes.zig").handleOllamaEmbed;
 const admission = @import("../api/admission.zig");
-const ModelRegistry = @import("../registry/registry.zig").ModelRegistry;
+const registry_mod = @import("../registry/registry.zig");
+const ModelRegistry = registry_mod.ModelRegistry;
 const TextGenTarget = @import("../api/media_gate.zig").TextGenTarget;
 const textGenRejectReason = @import("../api/media_gate.zig").textGenRejectReason;
 const textGenTargetOf = @import("../api/media_gate.zig").textGenTargetOf;
@@ -111,6 +119,202 @@ fn routeExists(path: []const u8) bool {
     if (std.mem.startsWith(u8, path, "/v1/responses/")) return true;
     for (ROUTE_PATHS) |p| if (std.mem.eql(u8, path, p)) return true;
     return false;
+}
+
+/// The LoRA gate's refusals as pure predicates: the router composes them with route and body facts,
+/// and tests pin each one without a connection.
+pub fn loraRouteRefusal(lora_route: bool, no_adapter_route: bool, has_lora_key: bool) ?[]const u8 {
+    if (!lora_route and no_adapter_route and has_lora_key) return "this route does not apply LoRA adapters";
+    return null;
+}
+
+pub fn singularLoraRefusal(post: bool, media_json_route: bool, json_body: bool, has_singular_key: bool) ?[]const u8 {
+    if (post and media_json_route and json_body and has_singular_key) return "this route does not apply a singular LoRA adapter";
+    return null;
+}
+
+const PackagePin = enum { ok, no_digest, mismatch };
+
+/// Compare a selected package's base pin with the served model's effective base digest.
+fn packagePinStatus(io: std.Io, lm: *registry_mod.LoadedModel, pin: *const [64]u8, allocator: std.mem.Allocator) PackagePin {
+    const eff = ablation.effectiveModelDigest(io, allocator, lm) orelse return .no_digest;
+    return if (std.mem.eql(u8, &eff, pin)) .ok else .mismatch;
+}
+
+const FreshLaunch = struct {
+    path: []const u8,
+    reference: []const u8,
+    fingerprint: lora_w.AdapterFingerprint,
+    manifest_hash: u64,
+    scale: ?f32,
+};
+
+/// Resolve a launch adapter package for per-request reload detection. A refusal sends the named
+/// error and returns null; `scale_override` replaces the package's lora default.
+fn resolveLaunchFresh(
+    allocator: std.mem.Allocator,
+    stream: *Conn,
+    path: []const u8,
+    adapter_io: std.Io,
+    arena: std.mem.Allocator,
+    lm: *registry_mod.LoadedModel,
+    ref: []const u8,
+    scale_override: ?f32,
+) !?FreshLaunch {
+    const fresh = adapters_mod.resolve(arena, adapter_io, ref) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.AdapterNotFound => {
+            try sendRequestRefusal(allocator, stream, path, 400, "AdapterNotFound", "the selected launch adapter was not found");
+            return null;
+        },
+        else => {
+            try sendRequestRefusal(allocator, stream, path, 400, "BadAdapterManifest", "the selected launch adapter's manifest cannot be read");
+            return null;
+        },
+    };
+    const pkg = fresh.package orelse {
+        try sendRequestRefusal(allocator, stream, path, 400, "BadAdapterManifest", "the launch adapter package has no lora part");
+        return null;
+    };
+    const lora_part = pkg.lora orelse {
+        try sendRequestRefusal(allocator, stream, path, 400, "BadAdapterManifest", "the launch adapter package has no lora part");
+        return null;
+    };
+    switch (packagePinStatus(adapter_io, lm, &pkg.pin, arena)) {
+        .ok => {},
+        .no_digest => {
+            try sendRequestRefusal(allocator, stream, path, 400, "AdapterBaseMismatch", "this model has no config.json digest for the package pin");
+            return null;
+        },
+        .mismatch => {
+            try sendRequestRefusal(allocator, stream, path, 400, "AdapterBaseMismatch", "adapter package base pin does not match the served model");
+            return null;
+        },
+    }
+    return .{
+        .path = fresh.path,
+        .reference = fresh.reference,
+        .fingerprint = fresh.fingerprint,
+        .manifest_hash = fresh.manifest_hash,
+        .scale = scale_override orelse lora_part.scale,
+    };
+}
+
+/// The decision head a decision request resolves: the request-selected
+/// adapter package's `decision_head` part, then the selected launch adapter's (the `/v1/decisions`
+/// default or a `--lora-module` alias with omitted `adapters`), then a head bundled in the model's own
+/// directory. A request naming adapters replaces the launch adapter, so its paired head is never used.
+fn resolveDecisionHead(
+    adapter_req: adapter_request_mod.Request,
+    model_dir: []const u8,
+    launch_view: lora_w.LaunchView,
+    launch_applies: bool,
+    alias_id: u64,
+    arena: std.mem.Allocator,
+    io: std.Io,
+) !DecisionHead {
+    for (adapter_req.entries[0..adapter_req.count]) |e| {
+        if (e.resolved.package) |p| if (p.decision_head) |h| return .{
+            .dir = h.dir,
+            .prompt = @tagName(h.prompt),
+            .max_length = h.max_length,
+            .batch_window_us = h.batch_window_us,
+            .format = @tagName(h.format),
+            .origin = .package,
+        };
+    }
+    if (!adapter_req.present) {
+        const ref: ?[]const u8 = blk: {
+            if (alias_id != 0) for (launch_view.modules) |m| if (m.id == alias_id)
+                break :blk if (m.reference.len > 0) m.reference else m.path;
+            if (launch_applies) if (launch_view.single) |s| break :blk if (s.reference.len > 0) s.reference else s.path;
+            break :blk null;
+        };
+        if (ref) |r| {
+            // A malformed/missing launch package surfaces by name; it never silently falls back to the
+            // model-level head (the request selected that adapter).
+            const resolved = try adapters_mod.resolve(arena, io, r);
+            if (resolved.package) |p| if (p.decision_head) |h| return .{
+                .dir = h.dir,
+                .prompt = @tagName(h.prompt),
+                .max_length = h.max_length,
+                .batch_window_us = h.batch_window_us,
+                .format = @tagName(h.format),
+                .origin = .launch,
+            };
+        }
+    }
+    // A bundled head ships beside the model's weights; a model without one answers "no decision head".
+    return .{ .dir = try arena.dupe(u8, model_dir), .origin = .model };
+}
+
+/// One-shot log for the operator/model cache-default conflict resolved in favor of the operator shared arm.
+var cache_defaults_conflict_logged = std.atomic.Value(bool).init(false);
+
+/// A request refusal in the API's own error shape, carrying the named error reason so clients can branch.
+fn sendRequestRefusal(allocator: std.mem.Allocator, stream: *Conn, path: []const u8, status: u16, name: ?[]const u8, message: []const u8) !void {
+    const status_line = switch (status) {
+        401 => "401 Unauthorized",
+        403 => "403 Forbidden",
+        else => "400 Bad Request",
+    };
+    if (isRoute(path, "/v1/messages")) return anthropic_api.sendAnthropicErrorWithReason(allocator, stream, if (status == 403) "permission_error" else "invalid_request_error", message, status, name);
+    if (std.mem.startsWith(u8, path, "/api/")) return sendOllamaErrorWithReason(allocator, stream, status_line, message, name);
+    return @import("errors.zig").sendErrorResponseWithReason(allocator, stream, status_line, if (status == 403) "forbidden" else "invalid_request_error", message, status, name);
+}
+
+/// Text adapter fields and cache policy are local-route features: a proxied model (<id>@<provider>/<peer>) refuses them
+/// rather than forwarding a host path.
+const ProbeRefusal = struct { status: u16, name: []const u8, message: []const u8 };
+
+fn proxiedAdapterFieldRefusal(keys: adapter_request_mod.Keys, nonnull_lora: bool, loopback: bool) ?ProbeRefusal {
+    if (keys.adapters or nonnull_lora) {
+        if (!loopback) {
+            const plural_only = keys.lora_plural and !keys.adapters;
+            return .{ .status = 403, .name = if (plural_only) "LoraPathsLocalOnly" else "AdaptersLocalOnly", .message = if (plural_only) "LoRA paths are served only to this machine" else "adapters are selectable only from this machine" };
+        }
+        return .{ .status = 400, .name = "UnsupportedAdapterKindOnRoute", .message = "adapters are not applied to a proxied model" };
+    }
+    if (keys.cache) return .{ .status = 400, .name = "CachePolicyNotServed", .message = "cache policy is not served on a proxied model" };
+    return null;
+}
+
+fn refuseProxiedAdapterFields(allocator: std.mem.Allocator, stream: *Conn, path: []const u8, body: []const u8) !bool {
+    const keys = adapter_request_mod.topLevelKeys(body);
+    var proxy_arena: ?std.heap.ArenaAllocator = null;
+    defer if (proxy_arena) |*a| a.deinit();
+    var nonnull_lora = false;
+    if (keys.lora) {
+        proxy_arena = std.heap.ArenaAllocator.init(allocator);
+        nonnull_lora = adapter_request_mod.hasNonNullLoraFields(proxy_arena.?.allocator(), body);
+    }
+    const r = proxiedAdapterFieldRefusal(keys, nonnull_lora, peerIsLoopback(stream)) orelse return false;
+    try sendRequestRefusal(allocator, stream, path, r.status, r.name, r.message);
+    return true;
+}
+
+/// The per-route adapter acceptance table: ablation only on chat/completions; cache never on decisions/systemone.
+pub fn adapterRouteOptions(path: []const u8, decision_post: bool) struct { allow_ablation: bool, allow_cache: bool } {
+    return .{
+        .allow_ablation = !decision_post and (isRoute(path, "/v1/chat/completions") or isRoute(path, "/v1/completions")),
+        .allow_cache = !decision_post,
+    };
+}
+
+fn decisionPostRoute(method: []const u8, path: []const u8) bool {
+    return std.mem.eql(u8, method, "POST") and (isRoute(path, "/v1/decisions") or isRoute(path, "/v1/systemone"));
+}
+
+fn isMediaJsonRoute(path: []const u8) bool {
+    return isRoute(path, "/v1/images/generations") or isRoute(path, "/v1/images/edits") or
+        isRoute(path, "/v1/audio/music-generations") or isRoute(path, "/v1/audio/sound-generations") or
+        isRoute(path, "/v1/video/generations") or isRoute(path, "/v1/3d/generations");
+}
+
+/// The routes whose main dispatch reaches the adapter/cache parser (decision POSTs and text-generation routes
+/// except transcriptions). Every other route must refuse adapter/cache fields before any early return.
+pub fn adapterBlockRoute(method: []const u8, path: []const u8) bool {
+    return (isTextGenRoute(method, path) and !isRoute(path, "/v1/audio/transcriptions")) or decisionPostRoute(method, path);
 }
 
 /// `/health`: `ok` only once the model serves at full speed, so a client that waits for it measures no start-up.
@@ -238,6 +442,7 @@ pub fn handleConnection(
     const raw_path = line_iter.next() orelse return;
     // Strip query string for route matching (e.g. /v1/messages?beta=true -> /v1/messages)
     const path = if (std.mem.indexOf(u8, raw_path, "?")) |qpos| raw_path[0..qpos] else raw_path;
+    stream.decision_route = isRoute(path, "/v1/decisions") or isRoute(path, "/v1/systemone");
     const request_body = if (total_read > header_end_pos) request[header_end_pos..total_read] else "";
     // Needed before model resolution, not just at the handler: `/v1/images/edits`
     // carries its model in a multipart FIELD, which only the content-type's
@@ -313,6 +518,61 @@ pub fn handleConnection(
     //    default model just to read metadata. `/v1/models` and the GET-side
     //    of the Responses API are pure registry/store reads — no model
     //    needed.
+    // The lossy reuse-stale header is loopback-only on every route, including early/proxied ones.
+    if (stream.kv_reuse_stale and !peerIsLoopback(stream)) {
+        try sendRequestRefusal(allocator, stream, path, 403, "CachePolicyLocalOnly", "lossy cache policies are served only to this machine");
+        return;
+    }
+    // Every route returning before the adapter block still refuses adapter/cache fields: the mechanism is
+    // loopback-only and served only on the listed inference routes (media keeps its own LoRA grammar).
+    {
+        const early_keys = adapter_request_mod.topLevelKeys(request_body);
+        if ((early_keys.anyAdapterField() or early_keys.cache or early_keys.ablation) and !adapterBlockRoute(method, path)) {
+            const loopback = peerIsLoopback(stream);
+            if (early_keys.ablation) {
+                try sendRequestRefusal(allocator, stream, path, 400, "BadAdapters", "the raw ablation request field was removed; select an ablation package with adapters");
+                return;
+            }
+            if (early_keys.adapters) {
+                if (!loopback) {
+                    try sendRequestRefusal(allocator, stream, path, 403, "AdaptersLocalOnly", "adapters are selectable only from this machine");
+                } else {
+                    try sendRequestRefusal(allocator, stream, path, 400, "UnsupportedAdapterKindOnRoute", "this route does not apply adapters");
+                }
+                return;
+            }
+            if (isMediaJsonRoute(path)) {
+                if (early_keys.cache) {
+                    try sendRequestRefusal(allocator, stream, path, 400, "CachePolicyNotServed", "cache policy is not served on this route");
+                    return;
+                }
+            } else {
+                var gate_arena = std.heap.ArenaAllocator.init(allocator);
+                defer gate_arena.deinit();
+                const outcome = adapter_request_mod.parse(gate_arena.allocator(), std.Io.Threaded.global_single_threaded.io(), request_body, .{
+                    .loopback = loopback,
+                    .allow_adapters = false,
+                    .allow_ablation = false,
+                    .allow_cache = true,
+                }) catch {
+                    try sendErrorResponse(allocator, stream, "500 Internal Server Error", "server_error", "adapter request failed", 500);
+                    return;
+                };
+                switch (outcome) {
+                    .ok => {
+                        if (early_keys.cache) {
+                            try sendRequestRefusal(allocator, stream, path, 400, "CachePolicyNotServed", "cache policy is not served on this route");
+                            return;
+                        }
+                    },
+                    .refused => |r| {
+                        try sendRequestRefusal(allocator, stream, path, r.status, r.name, r.message);
+                        return;
+                    },
+                }
+            }
+        }
+    }
     if (std.mem.eql(u8, method, "HEAD") and isRoute(path, "/")) {
         log.debug("HEAD / -> 200\n", .{});
         try sendResponse(stream, "200 OK", "text/plain", "");
@@ -530,14 +790,16 @@ pub fn handleConnection(
     if (!cache_internal) if (http_server.g_providers) |prov| if (lan_mod.splitRemoteId(requested_model_id)) |rid| if (prov.isProvider(rid.peer) and
         !isTunneledRequest(request[0..header_end_pos]) and registry.peek(requested_model_id) == null)
     {
-        if (try refuseProxiedAblation(allocator, stream, request_body)) return;
+        if (try refuseProxiedAdapterFields(allocator, stream, path, request_body)) return;
+        if (try refuseProxiedAblation(allocator, stream, path, request_body)) return;
         try handleProviderProxy(allocator, stream, prov, path, request_body, body_model, requested_model_id);
         return;
     };
     if (!cache_internal and http_server.g_lan != null and lan_mod.splitRemoteId(requested_model_id) != null and
         !isTunneledRequest(request[0..header_end_pos]) and registry.peek(requested_model_id) == null)
     {
-        if (try refuseProxiedAblation(allocator, stream, request_body)) return;
+        if (try refuseProxiedAdapterFields(allocator, stream, path, request_body)) return;
+        if (try refuseProxiedAblation(allocator, stream, path, request_body)) return;
         try handleLanProxy(allocator, stream, http_server.g_lan.?, method, raw_path, request_body, body_model, requested_model_id);
         return;
     }
@@ -551,7 +813,12 @@ pub fn handleConnection(
     // The request's adapter, off the RAW client string (the resolution below maps an alias to its base
     // entry): every submit surface reads it off the conn.
     stream.adapter_id = request_model.adapterIdFor(registry, requested_model_id, path);
+    stream.adapter_explicit = false;
     stream.fallback_from = null;
+    stream.cache_namespace = null;
+    stream.cache_reuse_stale = null;
+    stream.adapter_base_epoch = null;
+    stream.decision_head = null;
     switch (resolveRequestModelId(registry, &request_model.g_model_aliases, requested_model_id, path)) {
         .id => |id| requested_model_id = id,
         .unknown_path => {
@@ -569,6 +836,127 @@ pub fn handleConnection(
             requested_model_id = "";
         },
     }
+    // Request-level adapters: the `adapters` field names local adapter packages applied only to this request.
+    // Omitted = the surface default (base model; the launch adapter for decisions); `[]` = force the base model.
+    // The spec is registered only after the model's capability gate passes, so a refused request leaves no entry.
+    const adapter_io = std.Io.Threaded.global_single_threaded.io();
+    var adapter_req: adapter_request_mod.Request = .{};
+    var adapter_arena = std.heap.ArenaAllocator.init(allocator);
+    defer adapter_arena.deinit();
+    const adapter_keys = adapter_request_mod.topLevelKeys(request_body);
+    const media_json_route = isMediaJsonRoute(path);
+    const adapter_loopback = peerIsLoopback(stream);
+    var pending_lora: ?struct { path: []const u8, reference: []const u8, scale: ?f32, manifest_hash: u64, fingerprint: lora_w.AdapterFingerprint } = null;
+    // Transcriptions submit no adapter id, so adapters there would register an adapter nobody applies.
+    const decision_post = decisionPostRoute(method, path);
+    const lora_route = adapterBlockRoute(method, path);
+    // A route that cannot apply an adapter must refuse the field, not silently ignore it.
+    const no_adapter_route = isRoute(path, "/v1/embeddings") or isRoute(path, "/api/embed") or isRoute(path, "/api/embeddings") or
+        isRoute(path, "/v1/audio/transcriptions") or isRoute(path, "/v1/audio/speech") or
+        isRoute(path, "/v1/cache/export") or isRoute(path, "/v1/cache/import") or
+        isRoute(path, "/tokenize") or isRoute(path, "/detokenize") or isRoute(path, "/v1/models") or isRoute(path, "/props") or
+        (!std.mem.eql(u8, method, "POST") and (isRoute(path, "/v1/decisions") or isRoute(path, "/v1/systemone") or isRoute(path, "/v1/responses")));
+    // Non-loopback adapter fields are 403 on every route (media plural/singular grammar keeps its own rules).
+    if (!lora_route and !adapter_loopback) {
+        if (adapter_keys.adapters or (adapter_keys.lora and !adapter_keys.lora_plural and !media_json_route and adapter_request_mod.hasNonNullLoraFields(adapter_arena.allocator(), request_body))) {
+            try sendRequestRefusal(allocator, stream, path, 403, "AdaptersLocalOnly", "adapters are selectable only from this machine");
+            return;
+        }
+        if (adapter_keys.lora_plural and !media_json_route and adapter_request_mod.hasNonNullLoraFields(adapter_arena.allocator(), request_body)) {
+            try sendRequestRefusal(allocator, stream, path, 403, "LoraPathsLocalOnly", "LoRA paths are served only to this machine");
+            return;
+        }
+    }
+    const has_lora_fields = if (!lora_route and no_adapter_route and adapter_keys.lora) adapter_request_mod.hasNonNullLoraFields(adapter_arena.allocator(), request_body) else false;
+    if (loraRouteRefusal(lora_route, no_adapter_route, has_lora_fields)) |msg| {
+        try sendRequestRefusal(allocator, stream, path, 400, "UnsupportedAdapterKindOnRoute", msg);
+        return;
+    }
+    // Media routes own the plural grammar: a singular field on a JSON body is refused, never silently
+    // ignored. A multipart body is translated first (the edits handler checks its JSON form).
+    var lead: usize = 0;
+    while (lead < request_body.len and (request_body[lead] == ' ' or request_body[lead] == '\t' or request_body[lead] == '\n' or request_body[lead] == '\r')) lead += 1;
+    const json_body = std.mem.indexOf(u8, request_content_type, "application/json") != null or
+        (lead < request_body.len and request_body[lead] == '{');
+    if (singularLoraRefusal(std.mem.eql(u8, method, "POST"), media_json_route, json_body, media_mod.hasTopLevelSingularLoraKeyScanned(request_body))) |msg| {
+        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", msg, 400);
+        return;
+    }
+    if (lora_route) {
+        // Decision-route gate before resolution/parse: a media decision plugin refuses any adapters selection
+        // before names/manifests are read. The target id is resolved first so an unloaded pack (or an omitted
+        // model id resolving to the default) is still gated.
+        var gate_id: []const u8 = requested_model_id;
+        if (gate_id.len == 0 or std.mem.eql(u8, gate_id, "mlx-serve")) {
+            registry.mutex.lockUncancelable(stream.io);
+            gate_id = registry.default_id;
+            registry.mutex.unlock(stream.io);
+        }
+        // Facts are copied under ONE registry hold: a borrowed peek pointer must never be dereferenced
+        // after the lock drops (an unload can free it). An unloaded stub has no config yet, so the seam
+        // question is deferred to the post-load gate instead of refusing a cold decision+adapter load.
+        var gate_media_plugin = false;
+        var gate_seam_ok = true;
+        if (gate_id.len > 0) {
+            registry.mutex.lockUncancelable(stream.io);
+            defer registry.mutex.unlock(stream.io);
+            if (registry.peekLocked(gate_id)) |plm| {
+                gate_media_plugin = plm.media_plugin != null;
+                if (plm.config != null) gate_seam_ok = registry_mod.decisionTrunkCapable(plm) and plm.media_plugin == null and plm.transformer != null;
+            }
+        }
+        // A media decision plugin refuses package selection (`adapters`) and cache policy only; its own media
+        // `lora_path`/`lora_paths` grammar stays unchanged (design doc §Route matrix).
+        if (decision_post and gate_media_plugin) {
+            if (adapter_keys.adapters) {
+                if (!adapter_loopback) {
+                    try sendRequestRefusal(allocator, stream, path, 403, "AdaptersLocalOnly", "adapters are selectable only from this machine");
+                } else {
+                    try sendRequestRefusal(allocator, stream, path, 400, "UnsupportedAdapterKindOnRoute", "this model does not serve request-level adapters on /v1/decisions");
+                }
+                return;
+            }
+            if (adapter_keys.cache) {
+                try sendRequestRefusal(allocator, stream, path, 400, "CachePolicyNotServed", "cache policy is not served on decisions routes");
+                return;
+            }
+        } else {
+            const route_opts = adapterRouteOptions(path, decision_post);
+            const outcome = adapter_request_mod.parse(adapter_arena.allocator(), adapter_io, request_body, .{
+                .loopback = adapter_loopback,
+                .allow_adapters = true,
+                .allow_ablation = route_opts.allow_ablation,
+                .allow_cache = route_opts.allow_cache,
+                .allow_decision_head = decision_post,
+                .decision_seam_ok = if (decision_post) gate_seam_ok else true,
+            }) catch {
+                try sendErrorResponse(allocator, stream, "500 Internal Server Error", "server_error", "adapter request failed", 500);
+                return;
+            };
+            switch (outcome) {
+                .ok => |r| adapter_req = r,
+                .refused => |r| {
+                    try sendRequestRefusal(allocator, stream, path, r.status, r.name, r.message);
+                    return;
+                },
+            }
+        }
+    } else {
+        // Media routes keep their plural `lora_paths` grammar; the new text fields are refused there and everywhere
+        // else that does not apply adapters.
+        if (adapter_keys.adapters) {
+            try sendRequestRefusal(allocator, stream, path, 400, "UnsupportedAdapterKindOnRoute", "this route does not apply adapters");
+            return;
+        }
+        if (adapter_keys.cache) {
+            try sendRequestRefusal(allocator, stream, path, 400, "CachePolicyNotServed", "cache policy is not served on this route");
+            return;
+        }
+    }
+    for (adapter_req.entries[0..adapter_req.count]) |ae| {
+        if (!ae.resolved.under_root) log.info("[adapter] absolute path resolved: {s}\n", .{ae.resolved.path});
+    }
+
     // A headless server can promote a different default while a request waits, or between turns.
     if (requested_model_id.len == 0 or std.mem.eql(u8, requested_model_id, "mlx-serve")) {
         registry.mutex.lockUncancelable(stream.io);
@@ -682,7 +1070,283 @@ pub fn handleConnection(
     //    3D) models get a clean 400 instead of reaching a prefill that has
     //    no transformer to run (the SIGSEGV class documented on
     //    textGenRejectReason).
+    var cache_effective_shared = env.on(.MLX_SERVE_ADAPTER_SHARED_KV);
+    var cache_effective_reuse = false;
+    if (adapter_req.present) {
+        stream.adapter_explicit = true;
+        if (adapter_req.lora()) |le| {
+            pending_lora = .{ .path = le.loraPath(), .reference = le.resolved.reference, .scale = le.scale, .manifest_hash = le.resolved.manifest_hash, .fingerprint = le.resolved.fingerprint };
+        } else {
+            // `adapters: []`, or a non-lora set: the request names no lora adapter, so a launch default is ignored.
+            stream.adapter_id = lora_w.FORCE_BASE_ID;
+        }
+    }
+    if (stream.adapter_explicit) {
+        const sentinel_only = stream.adapter_id == lora_w.FORCE_BASE_ID;
+        const per_request = if (lm.config) |cfg| if (cfg.plugin) |b| b.parsed.caps.lora_per_request else false else false;
+        if (!per_request) {
+            if (!sentinel_only) {
+                try sendRequestRefusal(allocator, stream, path, 400, "UnsupportedAdapterKindOnRoute", "this model does not support per-request LoRA adapters");
+                return;
+            }
+            // A launch adapter that cannot be dropped is not a base request: refuse rather than silently serving it.
+            if (lora_w.launchFor(lm.path).single != null) {
+                try sendRequestRefusal(allocator, stream, path, 400, "UnsupportedAdapterKindOnRoute", "this model cannot drop its launch adapter");
+                return;
+            }
+            stream.adapter_id = 0;
+        }
+        // A per-request model keeps the sentinel: the plugin clears the launch head delta for an explicit base.
+    }
+    if (lora_route) {
+        if (decision_post) {
+            // Decisions/systemone do not use the prefix cache; the header alias is refused with the field.
+            if (adapter_req.cache.present or stream.kv_reuse_stale) {
+                try sendRequestRefusal(allocator, stream, path, 400, "CachePolicyNotServed", "cache policy is not served on decisions routes");
+                return;
+            }
+            cache_effective_shared = env.on(.MLX_SERVE_ADAPTER_SHARED_KV);
+        } else {
+            const policy = switch (adapter_request_mod.resolveCachePolicy(adapter_req.cache, stream.kv_reuse_stale, env.on(.MLX_SERVE_ADAPTER_SHARED_KV), lm.config != null and (lm.config.?.kv_reuse_stale_override orelse false))) {
+                .ok => |p| p,
+                .refused => |r| {
+                    try sendRequestRefusal(allocator, stream, path, r.status, r.name, r.message);
+                    return;
+                },
+            };
+            cache_effective_shared = policy.shared;
+            cache_effective_reuse = policy.reuse_stale;
+            if (policy.defaults_conflict and !cache_defaults_conflict_logged.swap(true, .monotonic)) {
+                log.warn("[cache] shared-KV operator default ignores a model kv_reuse_stale default\n", .{});
+            }
+            stream.cache_reuse_stale = policy.request_reuse_stale;
+            stream.cache_namespace = adapter_req.cache.namespace;
+        }
+    }
     const text_gen_reject: ?[]const u8 = textGenRejectReason(textGenTargetOf(lm));
+    // A request the route will refuse must leave no registry entry: register only after the reject checks.
+    if (pending_lora != null and isTextGenRoute(method, path)) if (text_gen_reject) |reason| {
+        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
+        return;
+    };
+    if (adapter_req.present and adapter_req.count > 0 and (isRoute(path, "/v1/decisions") or isRoute(path, "/v1/systemone")) and
+        (!registry_mod.decisionTrunkCapable(lm) or lm.media_plugin != null or lm.transformer == null))
+    {
+        const msg = if (lm.media_plugin != null) "this model does not serve request-level adapters on /v1/decisions" else "this model has no decision trunk for adapter selection";
+        try sendRequestRefusal(allocator, stream, path, 400, "UnsupportedAdapterKindOnRoute", msg);
+        return;
+    }
+    if (adapter_req.ablation()) |ae| {
+        const refusal = ablation.applyPackageAdapter(stream, lm, ae.ablationPath(), &ae.resolved.package.?.pin, ae.resolved.package.?.ablation.?.max_strength, ae.resolved.package.?.ablation.?.strength, ae.strength, ae.resolved.name, adapter_arena.allocator()) catch {
+            try sendErrorResponse(allocator, stream, "500 Internal Server Error", "server_error", "adapter ablation failed", 500);
+            return;
+        };
+        if (refusal) |r| {
+            try sendRequestRefusal(allocator, stream, path, r.code, r.reason, r.msg);
+            return;
+        }
+    }
+    // Model-fit/pin check for every selected package entry, after capability/route checks.
+    for (adapter_req.entries[0..adapter_req.count]) |*entry| {
+        if (entry.resolved.package == null) continue;
+        if (entry.hasAblation()) continue; // applyPackageAdapter checks capability before its pin
+        switch (packagePinStatus(adapter_io, lm, &entry.resolved.package.?.pin, adapter_arena.allocator())) {
+            .ok => {},
+            .no_digest => {
+                try sendRequestRefusal(allocator, stream, path, 400, "AdapterBaseMismatch", "this model has no config.json digest for the package pin");
+                return;
+            },
+            .mismatch => {
+                try sendRequestRefusal(allocator, stream, path, 400, "AdapterBaseMismatch", "adapter package base pin does not match the served model");
+                return;
+            },
+        }
+    }
+    // The capability gate passed: register the request's adapter now (a spec equal to the launch adapter
+    // names its pinned set, not a second resident copy). The registration is held until the slot pins it,
+    // so an LRU tick cannot evict it while the request waits on the GPU queue.
+    const launch_view = lora_w.launchFor(lm.path);
+    const launch_single = launch_view.single;
+    const per_request_log = if (lm.config) |cfg| if (cfg.plugin) |b| b.parsed.caps.lora_per_request else false else false;
+    const launch_applies = launch_single != null and (!per_request_log or (decision_post and !adapter_req.present));
+    // The decision head resolves package -> selected launch adapter -> model-level/bundled head. Stamped
+    // before launch re-resolution so an alias module is still identified by its launch id.
+    if (decision_post and lm.config != null and lm.media_plugin == null and lm.transformer != null and
+        registry_mod.decisionTrunkCapable(lm))
+    {
+        stream.decision_head = resolveDecisionHead(adapter_req, lm.path, launch_view, launch_applies, stream.adapter_id, adapter_arena.allocator(), adapter_io) catch |err| switch (err) {
+            error.AdapterNotFound => {
+                try sendRequestRefusal(allocator, stream, path, 400, "AdapterNotFound", "the selected launch adapter was not found");
+                return;
+            },
+            error.OutOfMemory => {
+                try sendErrorResponse(allocator, stream, "503 Service Unavailable", "out_of_memory", "adapter resolution ran out of memory", 503);
+                return;
+            },
+            error.AdapterOutsideRoot => {
+                try sendRequestRefusal(allocator, stream, path, 400, "AdapterPathEscape", "the selected launch adapter escapes the adapter root");
+                return;
+            },
+            error.BadAdapterName => {
+                try sendRequestRefusal(allocator, stream, path, 400, "BadAdapters", "the selected launch adapter's name is invalid");
+                return;
+            },
+            error.InvalidAdapterRoot => {
+                try sendRequestRefusal(allocator, stream, path, 400, "BadAdapters", "the adapter root (MLX_SERVE_ADAPTERS_DIR) is not an absolute path");
+                return;
+            },
+            else => {
+                try sendRequestRefusal(allocator, stream, path, 400, "BadAdapterManifest", "the selected launch adapter's manifest cannot be read");
+                return;
+            },
+        };
+    }
+    var registered_runtime: ?u64 = null;
+    defer if (registered_runtime) |id| lora_w.releaseRuntimeRegistration(id);
+    var refreshed_name: []const u8 = "";
+    var refreshed_scale: ?f32 = null;
+    // Re-resolve launch adapters each request: edits to manifest or weights must change identity/scale.
+    if (pending_lora == null and stream.adapter_id != 0) {
+        for (lora_w.launchModules()) |m| {
+            if (m.id != stream.adapter_id) continue;
+            const ref = if (m.reference.len > 0) m.reference else m.path;
+            const fresh = (try resolveLaunchFresh(allocator, stream, path, adapter_io, adapter_arena.allocator(), lm, ref, m.scale_override)) orelse return;
+            const changed = !m.fingerprint.eql(fresh.fingerprint) or fresh.manifest_hash != m.manifest_hash or !std.meta.eql(fresh.scale, m.scale);
+            if (changed) {
+                if (!per_request_log) {
+                    try sendRequestRefusal(allocator, stream, path, 400, "AdapterReloadRequired", "the launch adapter changed on disk; reload the model to apply it");
+                    return;
+                }
+                stream.adapter_id = lora_w.registerRuntimeAdapter(fresh.path, fresh.scale, fresh.manifest_hash, if (m.reference.len > 0) m.reference else fresh.reference) catch |err| switch (err) {
+                    error.TooManyAdapters => {
+                        try sendErrorResponse(allocator, stream, "503 Service Unavailable", "service_unavailable", "Too many runtime LoRA adapters are registered.", 503);
+                        return;
+                    },
+                    error.AdapterIdentityUnavailable => {
+                        try sendRequestRefusal(allocator, stream, path, 400, "BadAdapterManifest", "the LoRA adapter config or weights cannot be read");
+                        return;
+                    },
+                    else => {
+                        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "LoRA adapter could not be loaded.", 400);
+                        return;
+                    },
+                };
+                registered_runtime = stream.adapter_id;
+                refreshed_name = m.alias;
+                refreshed_scale = fresh.scale;
+            }
+        }
+    }
+    if (pending_lora == null and adapter_req.lora() == null and launch_applies) {
+        if (launch_single) |s| {
+            const ref = if (s.reference.len > 0) s.reference else s.path;
+            const fresh = (try resolveLaunchFresh(allocator, stream, path, adapter_io, adapter_arena.allocator(), lm, ref, s.scale_override)) orelse return;
+            const changed = !s.fingerprint.eql(fresh.fingerprint) or fresh.manifest_hash != s.manifest_hash or !std.meta.eql(fresh.scale, s.scale);
+            if (changed) {
+                if (!per_request_log) {
+                    try sendRequestRefusal(allocator, stream, path, 400, "AdapterReloadRequired", "the launch adapter changed on disk; reload the model to apply it");
+                    return;
+                }
+                stream.adapter_id = lora_w.registerRuntimeAdapter(fresh.path, fresh.scale, fresh.manifest_hash, if (s.reference.len > 0) s.reference else fresh.reference) catch |err| switch (err) {
+                    error.TooManyAdapters => {
+                        try sendErrorResponse(allocator, stream, "503 Service Unavailable", "service_unavailable", "Too many runtime LoRA adapters are registered.", 503);
+                        return;
+                    },
+                    error.AdapterIdentityUnavailable => {
+                        try sendRequestRefusal(allocator, stream, path, 400, "BadAdapterManifest", "the LoRA adapter config or weights cannot be read");
+                        return;
+                    },
+                    else => {
+                        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "LoRA adapter could not be loaded.", 400);
+                        return;
+                    },
+                };
+                registered_runtime = stream.adapter_id;
+                refreshed_name = std.fs.path.basename(fresh.path);
+                refreshed_scale = fresh.scale;
+            }
+        }
+    }
+    if (pending_lora) |p| {
+        var launch_id: ?u64 = null;
+        if (lora_w.launchFor(lm.path).single) |s| {
+            // A request may name the launch adapter by an equivalent path (relative vs absolute, dir vs
+            // its weights file): compare the resolved weights files, not the raw strings.
+            const io = std.Io.Threaded.global_single_threaded.io();
+            const ca = std.heap.c_allocator;
+            const launch_w = lora_w.resolveAdapterWeights(io, ca, s.path) catch null;
+            defer if (launch_w) |w| ca.free(w);
+            const req_w = lora_w.resolveAdapterWeights(io, ca, p.path) catch null;
+            defer if (req_w) |w| ca.free(w);
+            const same_path = if (launch_w != null and req_w != null)
+                std.mem.eql(u8, launch_w.?, req_w.?)
+            else
+                std.mem.eql(u8, s.path, p.path);
+            if (same_path and s.manifest_hash == p.manifest_hash and std.meta.eql(s.scale, p.scale) and s.fingerprint.eql(p.fingerprint))
+                launch_id = lora_w.launchAdapterId(lm.path);
+        }
+        stream.adapter_id = launch_id orelse (lora_w.registerRuntimeAdapter(p.path, p.scale, p.manifest_hash, p.reference) catch |err| switch (err) {
+            error.TooManyAdapters => {
+                try sendErrorResponse(allocator, stream, "503 Service Unavailable", "service_unavailable", "Too many runtime LoRA adapters are registered.", 503);
+                return;
+            },
+            error.AdapterIdentityUnavailable => {
+                try sendRequestRefusal(allocator, stream, path, 400, "BadAdapterManifest", "the LoRA adapter config or weights cannot be read");
+                return;
+            },
+            else => {
+                try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "LoRA adapter could not be loaded.", 400);
+                return;
+            },
+        });
+        if (launch_id == null) registered_runtime = stream.adapter_id;
+    }
+    if (lora_route) stream.adapter_base_epoch = lora_w.adapterCacheEpoch(0);
+    if (lora_route) {
+        var lora_buf: [192]u8 = undefined;
+        const lora_desc: []const u8 = if (adapter_req.lora()) |le|
+            ((if (le.scale) |s| std.fmt.bufPrint(&lora_buf, "lora:{s} scale={d}", .{ le.resolved.name, s }) else std.fmt.bufPrint(&lora_buf, "lora:{s}", .{le.resolved.name})) catch "lora")
+        else if (refreshed_name.len > 0) blk: {
+            if (refreshed_scale) |s| break :blk (std.fmt.bufPrint(&lora_buf, "lora:{s} scale={d}", .{ refreshed_name, s }) catch "lora:named");
+            break :blk (std.fmt.bufPrint(&lora_buf, "lora:{s}", .{refreshed_name}) catch "lora:named");
+        } else if (stream.adapter_id != 0) blk: {
+            for (launch_view.modules) |m| if (m.id == stream.adapter_id) {
+                if (m.scale) |s| break :blk (std.fmt.bufPrint(&lora_buf, "lora:{s} scale={d}", .{ m.alias, s }) catch "lora:named");
+                break :blk (std.fmt.bufPrint(&lora_buf, "lora:{s}", .{m.alias}) catch "lora:named");
+            };
+            break :blk "lora:named";
+        } else if (launch_applies) blk: {
+            if (launch_single) |single| {
+                const sname = std.fs.path.basename(single.path);
+                if (single.scale) |s| break :blk (std.fmt.bufPrint(&lora_buf, "lora:{s} scale={d}", .{ sname, s }) catch "lora:launch");
+                break :blk (std.fmt.bufPrint(&lora_buf, "lora:{s}", .{sname}) catch "lora:launch");
+            }
+            break :blk "lora:base";
+        } else if (adapter_req.present or pending_lora != null) "lora:base" else "lora:base";
+        var abl_buf: [160]u8 = undefined;
+        const abl_desc: []const u8 = if (adapter_req.ablation()) |ae|
+            (std.fmt.bufPrint(&abl_buf, "ablation:{s} strength={d:.3}", .{ ae.resolved.name, ae.strength }) catch "ablation")
+        else "ablation:none";
+        const effective_id: u64 = if (stream.adapter_id != 0) stream.adapter_id else if (launch_applies) lora_w.launchAdapterId(lm.path) else 0;
+        var logged_reuse = cache_effective_reuse;
+        if (logged_reuse and lm.config != null) {
+            const explicit_reuse_log: ?bool = adapter_req.cache.reuse_stale orelse if (stream.kv_reuse_stale) true else null;
+            const model_default_reuse = lm.config.?.kv_reuse_stale_override orelse false;
+            const real_adapter = effective_id != 0 and effective_id != lora_w.FORCE_BASE_ID;
+            const state_affecting = real_adapter and lora_w.runtimeCacheImpact(effective_id) == .state;
+            const blocked = lm.config.?.needsSsmEntries() or (real_adapter and state_affecting);
+            if (explicit_reuse_log == null and model_default_reuse and blocked) logged_reuse = false;
+        }
+        const fold_state: []const u8 = if (effective_id != 0 and lora_w.foldEpoch(effective_id) > 0)
+            "folded"
+        else if (effective_id != 0 and lora_w.runtimeCacheImpact(effective_id) != .none and env.on(.MLX_SERVE_ADAPTER_FOLD))
+            "on"
+        else
+            "off";
+        log.info("[adapter] {s} {s} id={d} cache={s} reuse_stale={} fold={s}\n", .{
+            lora_desc, abl_desc, effective_id, if (cache_effective_shared) "shared" else "isolated", logged_reuse, fold_state,
+        });
+    }
 
     if (std.mem.eql(u8, method, "GET") and isRoute(path, "/props")) {
         log.debug("GET  /props -> 200\n", .{});
@@ -763,6 +1427,11 @@ pub fn handleConnection(
             return;
         };
         defer allocator.free(json);
+        // The translated form is JSON: a singular LoRA field is refused like any JSON media route.
+        if (media_mod.hasTopLevelSingularLoraKeyScanned(json)) {
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "this route does not apply a singular LoRA adapter", 400);
+            return;
+        }
         try handleGen(allocator, stream, json, lm, .image);
     } else if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/audio/transcriptions")) {
         if (text_gen_reject) |reason| {
@@ -847,8 +1516,8 @@ fn isStatusRoute(method: []const u8, path: []const u8) bool {
 fn isTextGenRoute(method: []const u8, path: []const u8) bool {
     if (std.mem.eql(u8, method, "POST")) {
         const routes = [_][]const u8{
-            "/v1/chat/completions", "/v1/completions", "/v1/messages",
-            "/v1/responses",        "/api/chat",       "/api/generate",
+            "/v1/chat/completions",     "/v1/completions", "/v1/messages",
+            "/v1/responses",            "/api/chat",       "/api/generate",
             "/v1/audio/transcriptions",
         };
         for (routes) |r| if (std.mem.eql(u8, path, r)) return true;
@@ -869,10 +1538,7 @@ fn isResident(registry: *ModelRegistry, io: std.Io, id: []const u8) bool {
 /// What the handler at `path` would refuse `body` for before reading the model, or null: the handler's own check.
 fn bodyRejectReason(allocator: std.mem.Allocator, path: []const u8, body: []const u8) ?[]const u8 {
     const check: *const fn (std.json.ObjectMap) ?[]const u8 =
-        if (std.mem.eql(u8, path, "/v1/chat/completions")) chat_completions_api.messagesRejectReason
-        else if (std.mem.eql(u8, path, "/v1/messages")) anthropic_api.messagesRejectReason
-        else if (std.mem.eql(u8, path, "/v1/completions")) completions_api.promptRejectReason
-        else return null;
+        if (std.mem.eql(u8, path, "/v1/chat/completions")) chat_completions_api.messagesRejectReason else if (std.mem.eql(u8, path, "/v1/messages")) anthropic_api.messagesRejectReason else if (std.mem.eql(u8, path, "/v1/completions")) completions_api.promptRejectReason else return null;
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch return "Invalid JSON in request body";
     defer parsed.deinit();
     if (parsed.value != .object) return "Request body must be a JSON object";
@@ -910,10 +1576,11 @@ fn liveSessions(registry: *ModelRegistry, buf: *[2 * instr.MAX_SESSIONS]instr.Se
     return buf[0..n];
 }
 
-/// A body that asks for directional ablation never leaves the server: a provider or a LAN peer would run it unablated.
-fn refuseProxiedAblation(allocator: std.mem.Allocator, stream: *Conn, body: []const u8) !bool {
+/// A body that carries the retired raw `ablation` field never leaves the server: a provider or a LAN peer would
+/// run it unablated. The refusal names the removed field like a local route.
+fn refuseProxiedAblation(allocator: std.mem.Allocator, stream: *Conn, path: []const u8, body: []const u8) !bool {
     if (!ablation.bodyNamesAblation(allocator, body)) return false;
-    try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "ablation is not forwarded to a provider or a LAN peer; send it to a local model", 400);
+    try sendRequestRefusal(allocator, stream, path, 400, "BadAdapters", "the raw ablation request field was removed; select an ablation package with adapters");
     return true;
 }
 
@@ -979,6 +1646,18 @@ test "/health answers warming while start-up work is owed, ok once none is left"
     try std.testing.expectEqualStrings("{\"status\":\"ok\"}", healthReply(false, 0).body);
     try std.testing.expectEqualStrings("200 OK", healthReply(false, 0).status);
     try std.testing.expectEqualStrings("{\"status\":\"gpu context lost\"}", healthReply(true, 0).body);
+}
+
+test "LoRA gate: a no-adapter route refuses a LoRA field, a media JSON route refuses a singular one, a name and a path conflict" {
+    try std.testing.expect(loraRouteRefusal(false, true, true) != null);
+    try std.testing.expect(loraRouteRefusal(true, true, true) == null);
+    try std.testing.expect(loraRouteRefusal(false, true, false) == null);
+    try std.testing.expect(loraRouteRefusal(false, false, true) == null);
+    try std.testing.expect(singularLoraRefusal(true, true, true, true) != null);
+    try std.testing.expect(singularLoraRefusal(false, true, true, true) == null);
+    try std.testing.expect(singularLoraRefusal(true, false, true, true) == null);
+    try std.testing.expect(singularLoraRefusal(true, true, false, true) == null);
+    try std.testing.expect(singularLoraRefusal(true, true, true, false) == null);
 }
 
 test "routeExists answers endpoint existence without consulting the model" {
@@ -1129,14 +1808,15 @@ test "a <id>@<provider> or <id>@<peer> body that asks for ablation is refused be
     Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, io);
     defer _ = std.c.close(sv[0]);
     const a = std.testing.allocator;
-    try std.testing.expect(!try refuseProxiedAblation(a, &conn, "{\"model\":\"m@cloud\",\"messages\":[]}"));
-    try std.testing.expect(try refuseProxiedAblation(a, &conn, "{\"model\":\"m@cloud\",\"messages\":[],\"ablation\":{\"profile\":\"p\"}}"));
+    try std.testing.expect(!try refuseProxiedAblation(a, &conn, "POST /v1/chat/completions", "{\"model\":\"m@cloud\",\"messages\":[]}"));
+    try std.testing.expect(try refuseProxiedAblation(a, &conn, "POST /v1/chat/completions", "{\"model\":\"m@cloud\",\"messages\":[],\"ablation\":{\"profile\":\"p\"}}"));
     var buf: [1024]u8 = undefined;
     const n = std.c.recv(sv[1], &buf, buf.len, 0);
     try std.testing.expect(n > 0);
     const got = buf[0..@intCast(n)];
     try std.testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 400"));
-    try std.testing.expect(std.mem.indexOf(u8, got, "not forwarded to a provider") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got, "raw ablation request field was removed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got, "\"reason\":\"BadAdapters\"") != null);
 }
 
 /// What a keyless loopback client under `--api-key-strict` reads back within a second of sending only `head`.
@@ -1393,12 +2073,20 @@ test "--strict-model-ids answers 404 in each API's error shape and fallback obey
     defer model_queue.Test.restore(saved);
     defer model_queue.deinit(a);
     (try model_queue.Test.queue("m")).counts.in_flight = 1;
-    for ([_][]const u8{ "/v1/chat/completions", "/v1/completions", "/v1/audio/transcriptions", "/v1/decisions", "/v1/embeddings" }) |route| {
+    for ([_][]const u8{ "/v1/chat/completions", "/v1/completions", "/v1/audio/transcriptions", "/v1/embeddings" }) |route| {
         const out = try ask.reply(route, &resp);
         try std.testing.expect(std.mem.startsWith(u8, out, "HTTP/1.1 429 Too Many Requests\r\n"));
         try std.testing.expect(std.mem.indexOf(u8, out, "\r\nRetry-After: 1\r\n") != null);
         try std.testing.expect(std.mem.indexOf(u8, out, "\"type\":\"rate_limit_error\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, out, "queue_full") != null);
+    }
+    for ([_][]const u8{ "/v1/decisions", "/v1/systemone" }) |route| {
+        const out = try ask.reply(route, &resp);
+        try std.testing.expect(std.mem.startsWith(u8, out, "HTTP/1.1 429 Too Many Requests\r\n"));
+        try std.testing.expect(std.mem.indexOf(u8, out, "\r\nRetry-After: 1\r\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "\"detail\":") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "queue_full") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "\"error\":") == null);
     }
     const shapes = [_][2][]const u8{
         .{ "/v1/messages", "{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\"" },
@@ -1794,6 +2482,268 @@ test "an unknown model id logs at info the first time it is seen, at debug after
     try std.testing.expect(!seen.firstSight("gpt-4o"));
     try std.testing.expect(!seen.firstSight("gpt-4o"));
     try std.testing.expect(seen.firstSight("claude-3-opus"));
+}
+
+test "adapter route options: ablation on chat/completions only; cache refused on decisions/systemone" {
+    const chat = adapterRouteOptions("/v1/chat/completions", false);
+    try std.testing.expect(chat.allow_ablation and chat.allow_cache);
+    const comp = adapterRouteOptions("/v1/completions", false);
+    try std.testing.expect(comp.allow_ablation and comp.allow_cache);
+    for ([_][]const u8{ "/v1/messages", "/v1/responses", "/api/chat", "/api/generate" }) |p| {
+        const r = adapterRouteOptions(p, false);
+        try std.testing.expect(!r.allow_ablation and r.allow_cache);
+    }
+    for ([_][]const u8{ "/v1/decisions", "/v1/systemone" }) |p| {
+        const r = adapterRouteOptions(p, true);
+        try std.testing.expect(!r.allow_ablation and !r.allow_cache);
+    }
+}
+
+test "proxied adapter field refusal: adapter fields are local-only or unsupported, cache refused" {
+    const remote = proxiedAdapterFieldRefusal(.{ .adapters = true }, false, false).?;
+    try std.testing.expectEqual(@as(u16, 403), remote.status);
+    try std.testing.expectEqualStrings("AdaptersLocalOnly", remote.name);
+    const remote_legacy = proxiedAdapterFieldRefusal(.{ .lora = true }, true, false).?;
+    try std.testing.expectEqualStrings("AdaptersLocalOnly", remote_legacy.name);
+    const remote_plural = proxiedAdapterFieldRefusal(.{ .lora = true, .lora_plural = true }, true, false).?;
+    try std.testing.expectEqualStrings("LoraPathsLocalOnly", remote_plural.name);
+    // A null LoRA field behaves as omitted on a proxied model too.
+    try std.testing.expect(proxiedAdapterFieldRefusal(.{ .lora = true }, false, false) == null);
+    const local = proxiedAdapterFieldRefusal(.{ .adapters = true }, false, true).?;
+    try std.testing.expectEqual(@as(u16, 400), local.status);
+    try std.testing.expectEqualStrings("UnsupportedAdapterKindOnRoute", local.name);
+    const cache = proxiedAdapterFieldRefusal(.{ .cache = true }, false, false).?;
+    try std.testing.expectEqualStrings("CachePolicyNotServed", cache.name);
+    try std.testing.expect(proxiedAdapterFieldRefusal(.{}, false, false) == null);
+}
+
+test "adapter block route: only inference routes reach the adapter parser" {
+    try std.testing.expect(adapterBlockRoute("POST", "/v1/chat/completions"));
+    try std.testing.expect(adapterBlockRoute("POST", "/v1/completions"));
+    try std.testing.expect(adapterBlockRoute("POST", "/v1/decisions"));
+    try std.testing.expect(adapterBlockRoute("POST", "/v1/systemone"));
+    try std.testing.expect(adapterBlockRoute("POST", "/api/chat"));
+    try std.testing.expect(adapterBlockRoute("POST", "/api/generate"));
+    try std.testing.expect(!adapterBlockRoute("POST", "/v1/load-model"));
+    try std.testing.expect(!adapterBlockRoute("POST", "/v1/unload-model"));
+    try std.testing.expect(!adapterBlockRoute("POST", "/v1/embeddings"));
+    try std.testing.expect(!adapterBlockRoute("POST", "/v1/audio/transcriptions"));
+    try std.testing.expect(!adapterBlockRoute("GET", "/v1/models"));
+}
+
+test "decision head resolution: request package, selected launch adapter, then a bundled model head" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const al = arena.allocator();
+
+    var pin: [64]u8 = undefined;
+    @memset(&pin, '0');
+    var req: adapter_request_mod.Request = .{ .present = true, .count = 1 };
+    req.entries[0] = .{ .resolved = .{
+        .path = @constCast("lora"),
+        .name = @constCast("pkg"),
+        .reference = @constCast("pkg"),
+        .under_root = true,
+        .package = .{
+            .pin = pin,
+            .decision_head = .{ .dir = @constCast("head"), .prompt = .joint_schema, .max_length = 4096, .batch_window_us = 1000, .format = .lm_prior },
+        },
+    } };
+
+    const sel = try resolveDecisionHead(req, "/model", .{}, false, 0, al, std.testing.io);
+    try std.testing.expectEqual(DecisionHead.Origin.package, sel.origin);
+    try std.testing.expectEqualStrings("head", sel.dir);
+    try std.testing.expectEqual(@as(u32, 4096), sel.max_length.?);
+    try std.testing.expectEqual(@as(u32, 1000), sel.batch_window_us.?);
+    try std.testing.expectEqualStrings("lm_prior", sel.format.?);
+
+    // A request naming adapters replaces the launch adapter: its paired head is never used, so a
+    // launch adapter that no longer resolves cannot fail such a request.
+    const launch = lora_w.LaunchView{ .single = .{ .path = @constCast("/nonexistent/pkg") } };
+    const base_req: adapter_request_mod.Request = .{ .present = true, .explicit_base = true };
+    const model_sel = try resolveDecisionHead(base_req, "/model", launch, true, 0, al, std.testing.io);
+    try std.testing.expectEqual(DecisionHead.Origin.model, model_sel.origin);
+    try std.testing.expectEqualStrings("/model", model_sel.dir);
+    // A selected launch adapter that cannot be resolved surfaces by name, never a silent model fallback.
+    try std.testing.expectError(error.AdapterNotFound, resolveDecisionHead(.{}, "/model", launch, true, 0, al, std.testing.io));
+
+}
+
+test "decision head resolution: a selected launch package supplies its head" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "pkg");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkg/joint_head_config.json", .data = "{\"format\":\"lm_prior\",\"hidden_size\":4096}" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkg/joint_head.safetensors", .data = "" });
+    const manifest = "{\"format\":\"adapter-package\",\"version\":1,\"base\":{\"config_sha256\":\"e6d60019df2479b700341c2b0d953ff3dee36fecf6e41824a4a239489341c123\"},\"parts\":{\"decision_head\":{\"dir\":\".\",\"prompt\":\"joint_schema\",\"max_length\":8192,\"batch_window_us\":3000}}}";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkg/manifest.json", .data = manifest });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(std.testing.io, &buf);
+    const pkg_dir = try std.fs.path.join(std.testing.allocator, &.{ buf[0..n], "pkg" });
+    defer std.testing.allocator.free(pkg_dir);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const launch = lora_w.LaunchView{ .single = .{ .path = pkg_dir } };
+    const sel = try resolveDecisionHead(.{}, "/model", launch, true, 0, arena.allocator(), std.testing.io);
+    try std.testing.expectEqual(DecisionHead.Origin.launch, sel.origin);
+    try std.testing.expectEqualStrings(pkg_dir, sel.dir);
+    try std.testing.expectEqual(@as(u32, 8192), sel.max_length.?);
+    try std.testing.expectEqual(@as(u32, 3000), sel.batch_window_us.?);
+}
+
+test "decision head resolution: an alias module supplies its head unless adapters are present" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "pkg");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkg/joint_head_config.json", .data = "{\"format\":\"lm_prior\",\"hidden_size\":4096}" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkg/joint_head.safetensors", .data = "" });
+    const manifest = "{\"format\":\"adapter-package\",\"version\":1,\"base\":{\"config_sha256\":\"e6d60019df2479b700341c2b0d953ff3dee36fecf6e41824a4a239489341c123\"},\"parts\":{\"decision_head\":{\"dir\":\".\",\"prompt\":\"joint_schema\",\"max_length\":4096,\"batch_window_us\":1000}}}";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pkg/manifest.json", .data = manifest });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(std.testing.io, &buf);
+    const pkg_dir = try std.fs.path.join(std.testing.allocator, &.{ buf[0..n], "pkg" });
+    defer std.testing.allocator.free(pkg_dir);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const modules = [_]lora_w.LaunchModule{.{ .alias = @constCast("alias"), .path = pkg_dir, .id = 42 }};
+    const launch = lora_w.LaunchView{ .modules = &modules };
+    const sel = try resolveDecisionHead(.{}, "/model", launch, false, 42, arena.allocator(), std.testing.io);
+    try std.testing.expectEqual(DecisionHead.Origin.launch, sel.origin);
+    try std.testing.expectEqualStrings(pkg_dir, sel.dir);
+    // A request naming adapters drops the alias adapter and its paired head.
+    const base_req: adapter_request_mod.Request = .{ .present = true, .explicit_base = true };
+    const model_sel = try resolveDecisionHead(base_req, "/model", launch, false, 42, arena.allocator(), std.testing.io);
+    try std.testing.expectEqual(DecisionHead.Origin.model, model_sel.origin);
+}
+
+test "decision head resolution: a package without a head falls back to the model head" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var pin: [64]u8 = undefined;
+    @memset(&pin, '0');
+    var req: adapter_request_mod.Request = .{ .present = true, .count = 1 };
+    req.entries[0] = .{ .resolved = .{ .path = @constCast("lora"), .name = @constCast("pkg"), .reference = @constCast("pkg"), .under_root = true, .package = .{ .pin = pin } } };
+    const sel = try resolveDecisionHead(req, "/model", .{}, false, 0, arena.allocator(), std.testing.io);
+    try std.testing.expectEqual(DecisionHead.Origin.model, sel.origin);
+    try std.testing.expectEqualStrings("/model", sel.dir);
+}
+
+/// Send one real HTTP/1.1 request through `handleConnection` and return the raw reply bytes.
+fn syntheticHttpReply(method: []const u8, path: []const u8, body: []const u8, loopback: bool, out: []u8) ![]const u8 {
+    return syntheticHttpReplyWithHeaders(method, path, body, loopback, "", out);
+}
+
+fn syntheticHttpReplyWithHeaders(method: []const u8, path: []const u8, body: []const u8, loopback: bool, extra_headers: []const u8, out: []u8) ![]const u8 {
+    const mlx_engine = @import("../engines/mlx.zig");
+    const cpu_state = @import("../registry/cpu_state.zig");
+    const tokenizer_mod = @import("../../sdk/tokenizer/tokenizer.zig");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var reg = try ModelRegistry.init(a, io, null, 3, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("m", "/nonexistent/adapter-route-model", 1024);
+    try reg.setDefault("m");
+    const tok = try a.create(tokenizer_mod.Tokenizer);
+    tok.* = tokenizer_mod.Tokenizer.initEmptyForTests(a, .byte_level_bpe);
+    entry.tokenizer = tok;
+    entry.state = .ready;
+    var stub = try cpu_state.buildGgufStubCpuState(a, .llama, 0);
+    defer cpu_state.freeCpuState(a, &stub);
+    const sch = try mlx_engine.start(a, io, .{
+        .registry = reg,
+        .entry = entry,
+        .config = stub.config,
+        .tok = stub.tok,
+        .chat_config = stub.chat_config,
+        .model_dir = "",
+        .no_initial_load = true,
+        .warmup_eager = false,
+    }, 1);
+    defer sch.deinit();
+    const prev = .{ http_server.global_registry, http_server.g_api_key, http_server.g_api_key_strict, http_server.g_lan, http_server.launch().global_scheduler };
+    defer {
+        http_server.global_registry = prev[0];
+        http_server.g_api_key = prev[1];
+        http_server.g_api_key_strict = prev[2];
+        http_server.g_lan = prev[3];
+        http_server.launch().global_scheduler = prev[4];
+    }
+    http_server.global_registry = reg;
+    http_server.g_api_key = null;
+    http_server.g_api_key_strict = false;
+    http_server.g_lan = null;
+    http_server.launch().global_scheduler = sch;
+    var sv: [2]std.posix.fd_t = undefined;
+    try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+    defer _ = std.c.close(sv[1]);
+    var conn: Conn = undefined;
+    const addr: std.Io.net.IpAddress = if (loopback) .{ .ip4 = std.Io.net.Ip4Address.loopback(0) } else .{ .ip4 = .{ .bytes = .{ 192, 168, 1, 5 }, .port = 1234 } };
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = addr } }, std.testing.io);
+    const req = try std.fmt.allocPrint(a, "{s} {s} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n{s}Content-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ method, path, extra_headers, body.len, body });
+    defer a.free(req);
+    _ = std.c.send(sv[1], req.ptr, req.len, 0);
+    const server = try std.Thread.spawn(.{}, struct {
+        fn run(c: *Conn) void {
+            handleConnection(std.testing.allocator, c) catch {};
+            c.close();
+        }
+    }.run, .{&conn});
+    var total: usize = 0;
+    while (total < out.len) {
+        const n = std.c.recv(sv[1], out[total..].ptr, out.len - total, 0);
+        if (n <= 0) break;
+        total += @intCast(n);
+    }
+    server.join();
+    return out[0..total];
+}
+
+test "adapter HTTP gates: early routes and inference routes refuse with named reasons" {
+    var buf: [4096]u8 = undefined;
+    const load_remote = try syntheticHttpReply("POST", "/v1/load-model", "{\"adapters\":[\"omp\"]}", false, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, load_remote, "HTTP/1.1 403") != null);
+    try std.testing.expect(std.mem.indexOf(u8, load_remote, "\"reason\":\"AdaptersLocalOnly\"") != null);
+    const load_local = try syntheticHttpReply("POST", "/v1/load-model", "{\"adapters\":[\"omp\"]}", true, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, load_local, "HTTP/1.1 400") != null);
+    try std.testing.expect(std.mem.indexOf(u8, load_local, "\"reason\":\"UnsupportedAdapterKindOnRoute\"") != null);
+    const unload_remote = try syntheticHttpReply("POST", "/v1/unload-model", "{\"adapters\":[\"omp\"]}", false, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, unload_remote, "\"reason\":\"AdaptersLocalOnly\"") != null);
+    const root_remote = try syntheticHttpReply("POST", "/", "{\"lora_path\":\"omp\"}", false, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, root_remote, "\"reason\":\"AdaptersLocalOnly\"") != null);
+    const ollama_early = try syntheticHttpReply("POST", "/api/tags", "{\"adapters\":[\"omp\"]}", false, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, ollama_early, "\"reason\":\"AdaptersLocalOnly\"") != null);
+    const media_singular = try syntheticHttpReply("POST", "/v1/images/generations", "{\"model\":\"m\",\"lora_path\":\"omp\"}", false, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, media_singular, "HTTP/1.1 400") != null);
+    try std.testing.expect(std.mem.indexOf(u8, media_singular, "this route does not apply a singular LoRA adapter") != null);
+    const header_main = try syntheticHttpReplyWithHeaders("POST", "/v1/chat/completions", "{\"model\":\"m\",\"messages\":[]}", false, "X-MLX-KV-Reuse-Stale: 1\r\n", &buf);
+    try std.testing.expect(std.mem.indexOf(u8, header_main, "HTTP/1.1 403") != null);
+    try std.testing.expect(std.mem.indexOf(u8, header_main, "\"reason\":\"CachePolicyLocalOnly\"") != null);
+    const header_early = try syntheticHttpReplyWithHeaders("POST", "/v1/load-model", "{}", false, "X-MLX-KV-Reuse-Stale: 1\r\n", &buf);
+    try std.testing.expect(std.mem.indexOf(u8, header_early, "HTTP/1.1 403") != null);
+    try std.testing.expect(std.mem.indexOf(u8, header_early, "\"reason\":\"CachePolicyLocalOnly\"") != null);
+    const embeddings_plural = try syntheticHttpReply("POST", "/v1/embeddings", "{\"lora_paths\":[\"omp\"]}", false, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, embeddings_plural, "HTTP/1.1 403") != null);
+    try std.testing.expect(std.mem.indexOf(u8, embeddings_plural, "\"reason\":\"LoraPathsLocalOnly\"") != null);
+    const embeddings_local = try syntheticHttpReply("POST", "/v1/embeddings", "{\"adapters\":[\"omp\"]}", true, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, embeddings_local, "\"reason\":\"UnsupportedAdapterKindOnRoute\"") != null);
+    for ([_][]const u8{ "/v1/chat/completions", "/v1/messages", "/v1/responses", "/api/chat", "/api/generate", "/v1/decisions", "/v1/systemone" }) |p| {
+        const reply = try syntheticHttpReply("POST", p, "{\"model\":\"m\",\"messages\":[],\"prompt\":\"x\",\"max_tokens\":1,\"adapters\":[\"omp\"]}", false, &buf);
+        try std.testing.expect(std.mem.indexOf(u8, reply, "HTTP/1.1 403") != null);
+        try std.testing.expect(std.mem.indexOf(u8, reply, "\"reason\":\"AdaptersLocalOnly\"") != null);
+    }
+    for ([_][]const u8{ "/v1/decisions", "/v1/systemone" }) |p| {
+        const reply = try syntheticHttpReply("POST", p, "{\"model\":\"m\",\"cache\":{}}", true, &buf);
+        try std.testing.expect(std.mem.indexOf(u8, reply, "HTTP/1.1 400") != null);
+        try std.testing.expect(std.mem.indexOf(u8, reply, "\"reason\":\"CachePolicyNotServed\"") != null);
+    }
+    // The retired raw ablation field is refused by name on early, media and inference routes.
+    for ([_][]const u8{ "/v1/embeddings", "/v1/load-model", "/v1/chat/completions" }) |p| {
+        const reply = try syntheticHttpReply("POST", p, "{\"model\":\"m\",\"messages\":[],\"ablation\":{\"profile\":\"p\"}}", true, &buf);
+        try std.testing.expect(std.mem.indexOf(u8, reply, "HTTP/1.1 400") != null);
+        try std.testing.expect(std.mem.indexOf(u8, reply, "\"reason\":\"BadAdapters\"") != null);
+    }
 }
 
 test {

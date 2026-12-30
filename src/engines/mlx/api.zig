@@ -4,6 +4,7 @@
 const std = @import("std");
 const local = @import("../../sdk/util/io_util.zig").local;
 const mlx = @import("../../mlx/ffi.zig");
+const log = @import("../../sdk/util/log.zig");
 const abi_plugin = @import("../../abi/plugin.zig");
 const host = @import("../../host/engines/mlx.zig");
 const params = @import("../../host/gpu_thread/params.zig");
@@ -11,6 +12,7 @@ const requests = @import("../../host/gpu_thread/requests.zig");
 const ModelConfig = @import("../../sdk/config/model.zig").ModelConfig;
 const LoadedModel = @import("../../host/registry/registry.zig").LoadedModel;
 const scheduler = @import("scheduler.zig");
+const Transformer = @import("transformer.zig").Transformer;
 const verdict = @import("batching/verdict.zig");
 const model_state = @import("runtime/model_state.zig");
 const distributed = @import("cluster/distributed.zig");
@@ -20,6 +22,16 @@ const recall_mod = @import("spec/recall.zig");
 const peer_transfer = @import("cache/peer_transfer.zig");
 const Scheduler = scheduler.Scheduler;
 const Slot = scheduler.Slot;
+
+/// A plugin hook's failure name, copied out of plugin-owned memory: the host classifies it later on this
+/// thread, after the hook's `why` buffer may be reused. The inference thread is the only caller, and the
+/// returned slice aliases this buffer until the next hook failure; every caller consumes it immediately.
+var hook_err_buf: [64]u8 = undefined;
+fn hookErrName(name: []const u8) []const u8 {
+    const n = @min(name.len, hook_err_buf.len);
+    @memcpy(hook_err_buf[0..n], name[0..n]);
+    return hook_err_buf[0..n];
+}
 
 pub const table: host.Api = .{
     .admission = &@import("engine_admission.zig").table,
@@ -41,7 +53,11 @@ pub const table: host.Api = .{
     .unload_resident = model_state.unloadResident,
     .holds_pair = distributed.holds,
     .hot_cache_bytes = hotCacheBytes,
+    .live_bytes = liveBytes,
     .run_generation = runGeneration,
+    .run_decision_prefills = runDecisionPrefills,
+    .decision_target = decisionTarget,
+    .decision_adapter_head = decisionAdapterHead,
     .compute_embeddings = computeEmbeddings,
     .encode_vision = encodeVision,
     .export_cache = exportCache,
@@ -73,6 +89,12 @@ pub const table: host.Api = .{
     .install_admission_hooks = @import("admission/admit.zig").installSchedulerHooks,
     .set_gen_yield = setGenYield,
 };
+
+fn liveBytes(lm: *const LoadedModel) u64 {
+    const raw = lm.transformer orelse return 0;
+    const xfm: *Transformer = @ptrCast(@alignCast(raw));
+    return @import("plugin/driver.zig").liveBytes(xfm);
+}
 
 fn addr() callconv(.c) *const anyopaque {
     return &table;
@@ -147,6 +169,42 @@ fn runGeneration(sch: *Scheduler, req: *requests.GenRequest) ?[]const u8 {
     return null;
 }
 
+fn runDecisionPrefills(sch: *Scheduler, prompts: []const host.DecisionPrompt, cfg: *const ModelConfig, lm: *LoadedModel) ?[]const u8 {
+    scheduler.runDecisionPrefills(sch, prompts, cfg, lm) catch |e| return @errorName(e);
+    return null;
+}
+
+fn decisionTarget(lm: *const LoadedModel) ?host.DecisionTarget {
+    const raw = lm.transformer orelse return null;
+    const xfm: *Transformer = @ptrCast(@alignCast(raw));
+    if (xfm.lm_head_w.ctx == null) return null;
+    // The handles are refcounted and thread-safe, and the job's model refcount holds the model across an
+    // unload: the host reads them on the connection thread while the inference thread owns the weights.
+    return .{ .stream = xfm.s, .lm_head_w = xfm.lm_head_w, .lm_head_s = xfm.lm_head_s, .lm_head_b = xfm.lm_head_b };
+}
+
+fn decisionAdapterHead(lm: *const LoadedModel, adapter_id: u64, out: *host.DecisionAdapterHead) host.Err {
+    const raw = lm.transformer orelse return "AdapterNotSupported";
+    const xfm: *Transformer = @ptrCast(@alignCast(raw));
+    // Base and explicit base need no adapter head: a non-qwen4 trunk still scores with its own head.
+    if (adapter_id == 0 or adapter_id == @import("../../sdk/weights/lora.zig").FORCE_BASE_ID) return null;
+    // The adapter head is the plugin's own hook: the engine never names a model trunk.
+    const b = xfm.plugin orelse return "AdapterNotSupported";
+    // No hook means no adapter head: the base head is the lexical evidence, with the adapted hidden.
+    // A plugin that declares per-request LoRA without the hook is a misconfiguration, not that fallback.
+    const hook = b.table.adapterHeadOf() orelse {
+        if (xfm.config.plugin) |pb| if (pb.parsed.caps.lora_per_request) return "AdapterHeadNotSupported";
+        log.debug("[decision] adapter head hook absent; scoring with the base head\n", .{});
+        return null;
+    };
+    var ref: abi_plugin.AdapterHeadRef = .{};
+    const v = hook(b.model, adapter_id, &ref);
+    if (!v.isOk()) return hookErrName(v.why.slice());
+    if (ref.at) |p| out.at = @as(*const mlx.mlx_array, @ptrCast(@alignCast(p))).*;
+    if (ref.bt) |p| out.bt = @as(*const mlx.mlx_array, @ptrCast(@alignCast(p))).*;
+    return null;
+}
+
 fn computeEmbeddings(sch: *Scheduler, req: *requests.EmbedRequest, out: *[][]f32) ?[]const u8 {
     out.* = scheduler.computeEmbeddings(sch, req) catch |e| return @errorName(e);
     return null;
@@ -186,7 +244,7 @@ fn pluginWordTimes(gpa: std.mem.Allocator, lm: *LoadedModel, pcm: []const f32, u
     for (units, strs) |u, *s| s.* = abi_plugin.Str.of(u);
     var got: abi_plugin.Span(u32) = .{};
     const v = run(p.model, .of(pcm), .of(strs), .of(activity), speakers, &got);
-    if (!v.isOk()) return v.why.slice();
+    if (!v.isOk()) return hookErrName(v.why.slice());
     out.* = gpa.dupe(u32, got.slice()) catch return "OutOfMemory";
     return null;
 }
@@ -196,7 +254,7 @@ fn pluginDiarize(gpa: std.mem.Allocator, lm: *LoadedModel, pcm: []const f32, spe
     const run = p.hooks.diarize orelse return "Unsupported";
     var got: abi_plugin.Span(f32) = .{};
     const v = run(p.model, .of(pcm), speakers, &got);
-    if (!v.isOk()) return v.why.slice();
+    if (!v.isOk()) return hookErrName(v.why.slice());
     out.* = gpa.dupe(f32, got.slice()) catch return "OutOfMemory";
     return null;
 }

@@ -55,7 +55,7 @@ pub fn toModelConfig(a: std.mem.Allocator, c: *const Config, dir: ?[]const u8) !
     return m;
 }
 
-/// The family's fields the engine's config has no slot for.
+/// Fields the plugin parses itself: the family's fields the engine's config has no slot for.
 fn isPluginOnly(comptime name: []const u8) bool {
     @setEvalBranchQuota(10_000);
     for ([_][]const u8{ "embedded_ngram", "mrope_inv_freq", "trunk_quant", "ngram_file", "ngram_file_len", "scaling_overrides", "scaling_window", "thinks_by_default" }) |n| {

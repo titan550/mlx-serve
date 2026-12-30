@@ -6,6 +6,8 @@
 
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
+const log = @import("../../sdk/util/log.zig");
+const env = @import("../../env.zig");
 const model = @import("../../sdk/config/model.zig");
 const qwen4_mod = @import("qwen4_exp.zig");
 const mtp = @import("mtp.zig");
@@ -33,6 +35,161 @@ const MoeMlpWeights = @import("../../sdk/blocks/moe/weights.zig").MoeMlpWeights;
 const routed_weights = @import("../../sdk/weights/routed.zig");
 const streamed_weights = @import("../../sdk/weights/streamed.zig");
 
+/// One adapter's LoRA refs for one layer: attention and the shared expert, null when the adapter names none.
+pub const LayerLora = struct {
+    q: ?lora.Ref = null,
+    k: ?lora.Ref = null,
+    v: ?lora.Ref = null,
+    o: ?lora.Ref = null,
+    shared_gate: ?lora.Ref = null,
+    shared_up: ?lora.Ref = null,
+    shared_down: ?lora.Ref = null,
+    /// Stacked routed-expert refs in gather_mm orientation: `at` is [E, in, r], `bt` is [E, r, out].
+    /// The fused gate_up delta: rows 0..half add to the gate, rows half..end to up.
+    experts_gate_up: ?lora.Ref = null,
+    experts_down: ?lora.Ref = null,
+    /// Hybrid layers' linear-attention projections (GDN): the fused qkvz/ba deltas are concatenated at
+    /// forward time from the qkv/z and a/b parts.
+    lin_qkv: ?lora.Ref = null,
+    lin_z: ?lora.Ref = null,
+    lin_out: ?lora.Ref = null,
+    lin_a: ?lora.Ref = null,
+    lin_b: ?lora.Ref = null,
+};
+
+/// A requantized projection (packed weight, scales, biases) a folded adapter serves in place of the base's.
+pub const QuantTriple = struct {
+    w: mlx.mlx_array,
+    s: mlx.mlx_array,
+    b: mlx.mlx_array,
+    /// A triple the trunk's fold cache owns: a deduplicated fold is referenced, never freed by its adapter.
+    owned: bool = true,
+
+    pub fn deinit(self: *QuantTriple) void {
+        if (!self.owned) return;
+        _ = mlx.mlx_array_free(self.w);
+        _ = mlx.mlx_array_free(self.s);
+        _ = mlx.mlx_array_free(self.b);
+    }
+};
+
+pub fn quantTripleBytes(t: QuantTriple) u64 {
+    return @as(u64, mlx.mlx_array_size(t.w)) * @as(u64, mlx.mlx_array_itemsize(t.w)) +
+        @as(u64, mlx.mlx_array_size(t.s)) * @as(u64, mlx.mlx_array_itemsize(t.s)) +
+        @as(u64, mlx.mlx_array_size(t.b)) * @as(u64, mlx.mlx_array_itemsize(t.b));
+}
+
+/// A folded adapter's merged shared-expert projections, keyed by the layer's MoE weights.
+pub const SharedFold = struct {
+    gate: ?QuantTriple = null,
+    up: ?QuantTriple = null,
+    down: ?QuantTriple = null,
+    /// The joined gate|up weight, so the fused shared GEMM re-enables once both parts are folded.
+    gu: ?QuantTriple = null,
+
+    pub fn deinit(self: *SharedFold) void {
+        inline for (.{ "gate", "up", "down", "gu" }) |field| if (@field(self, field)) |*t| t.deinit();
+    }
+};
+
+/// One folded adapter's merged attention projections, per layer; null where the adapter names none.
+pub const Folded = struct {
+    q: ?QuantTriple = null,
+    k: ?QuantTriple = null,
+    v: ?QuantTriple = null,
+    o: ?QuantTriple = null,
+    /// A hybrid layer's output projection; the fused qkv|z|a|b triple stays unfused.
+    lin_out: ?QuantTriple = null,
+    /// The joined q|k|v weight, so the fused attention GEMM re-enables once all three parts are folded.
+    qkv: ?QuantTriple = null,
+
+    pub fn deinit(self: *Folded) void {
+        inline for (.{ "q", "k", "v", "o", "lin_out", "qkv" }) |field| if (@field(self, field)) |*t| t.deinit();
+    }
+};
+
+/// How many runtime adapter sets stay resident at once, beside the pinned launch set.
+pub const MAX_LOADED_ADAPTERS: usize = 8;
+/// Resident bytes of idle runtime adapter sets: small adapters fit more, expert-heavy ones fewer.
+pub const MAX_ADAPTER_BYTES: u64 = 8 << 30;
+
+/// One loaded adapter on a trunk: its launch file (when it came from `--lora`), per-layer refs, the MoE refs keyed
+/// by each layer's weights, and the split-B views the attach created.
+pub const AdapterSet = struct {
+    id: u64,
+    last_use: u64 = 0,
+    /// The launch adapter is never evicted (it has no runtime registry entry to reload from).
+    pinned: bool = false,
+    attach: ?lora.LaunchAttach = null,
+    /// An output-projection delta when the adapter names `lm_head` (`lora.textRef`).
+    lm_head: lora.Ref = lora.no_ref,
+    refs: []LayerLora = &.{},
+    by_mw: std.AutoHashMapUnmanaged(*const MoeMlpWeights, LayerLora) = .empty,
+    owned: std.ArrayList(mlx.mlx_array) = .empty,
+    /// Measured resident bytes of this set (file tensors, owned transposes, lm_head refs), refreshed at attach.
+    bytes: u64 = 0,
+    /// Requests this adapter served, the traffic detector's input: a hot adapter keeps its variant, a cold one evicts.
+    uses: u64 = 0,
+    /// The fold was refused once (ternary/dense base or a fold error): never retried on every activation.
+    fold_refused: bool = false,
+    /// Requests since the last traffic report: the windowed rate the log prints, reset at each report.
+    window_uses: u64 = 0,
+    /// Merged attention projections when `MLX_SERVE_ADAPTER_FOLD` merged them at attach; null = unfolded.
+    folded: ?[]Folded = null,
+    /// Merged shared-expert projections, keyed by the layer's MoE weights (a streamed pack stacks a copy).
+    folded_shared: std.AutoHashMapUnmanaged(*const MoeMlpWeights, SharedFold) = .empty,
+    /// The fold consumed shared-expert refs: the per-row path has no folded shared lookup, so this set stays out of
+    /// mixed-adapter ticks (its refs are null after the fold).
+    folded_shared_consumed: bool = false,
+
+    pub fn measureBytes(self: *const AdapterSet) u64 {
+        var total: u64 = 0;
+        if (self.attach) |*at| {
+            for (at.ad.file.entries) |e| total += arrayBytes(e.at) + arrayBytes(e.bt);
+        }
+        if (self.lm_head.at.ctx != null) total += arrayBytes(self.lm_head.at) + arrayBytes(self.lm_head.bt);
+        for (self.owned.items) |a| total += arrayBytes(a);
+        if (self.folded) |folded| for (folded) |row| {
+            inline for (.{ "q", "k", "v", "o", "lin_out", "qkv" }) |field| {
+                if (@field(row, field)) |t| {
+                    if (t.owned) total += quantTripleBytes(t);
+                }
+            }
+        };
+        var shared_it = self.folded_shared.valueIterator();
+        while (shared_it.next()) |f| {
+            inline for (.{ "gate", "up", "down", "gu" }) |field| {
+                if (@field(f, field)) |t| {
+                    if (t.owned) total += quantTripleBytes(t);
+                }
+            }
+        }
+        return total;
+    }
+
+    fn arrayBytes(a: mlx.mlx_array) u64 {
+        return @as(u64, mlx.mlx_array_size(a)) * @as(u64, mlx.mlx_array_itemsize(a));
+    }
+
+    pub fn deinit(self: *AdapterSet, allocator: std.mem.Allocator) void {
+        if (self.lm_head.at.ctx != null) _ = mlx.mlx_array_free(self.lm_head.at);
+        if (self.lm_head.bt.ctx != null) _ = mlx.mlx_array_free(self.lm_head.bt);
+        if (self.attach) |*at| at.deinit();
+        if (self.refs.len > 0) allocator.free(self.refs);
+        if (self.folded) |folded| {
+            for (folded) |*row| row.deinit();
+            allocator.free(folded);
+        }
+        var shared_it = self.folded_shared.valueIterator();
+        while (shared_it.next()) |f| f.deinit();
+        self.folded_shared.deinit(allocator);
+        self.by_mw.deinit(allocator);
+        for (self.owned.items) |a| _ = mlx.mlx_array_free(a);
+        self.owned.deinit(allocator);
+    }
+};
+const Ablation = @import("ablate.zig").Ablation;
+
 pub const Trunk = struct {
     /// Borrowed: its owner (the plugin's model, or the engine's legacy shell) frees it after the trunk.
     config: model.ModelConfig,
@@ -45,15 +202,34 @@ pub const Trunk = struct {
     lm_head_w: mlx.mlx_array,
     lm_head_s: mlx.mlx_array,
     lm_head_b: mlx.mlx_array,
-    /// A `--lora` adapter on the output projection, served unfused: `lora.delta` on the head's input
-    /// at every projection site — the joined vocabulary verify and the MTP draft head read the same
-    /// adjusted logits. `no_ref` when the launch names none.
+    /// The active adapter's output-projection delta (or the launch adapter's default when none is active),
+    /// applied at every head site so decode, joined verify and the MTP draft read the same adjusted logits.
     lm_head_lora: lora.Ref = lora.no_ref,
+    /// The launch adapter's lm_head ref, kept as the default head delta (base chat included) when no
+    /// request adapter is active.
+    launch_lm_head: lora.Ref = lora.no_ref,
     /// A ternary 2-bit pack: its projections read the 2-bit kernels (`trunk/linear.zig` `qmatmul`).
     ternary_2bit: bool = false,
     moe_layers: []MoeLayerWeights,
     /// Arrays the loader built (transposed bf16, folded hyper-connection weights): freed with the trunk.
     moe_owned_bf16: []mlx.mlx_array = &.{},
+    /// Request-level adapters by request id (`Forward.adapter_id`); 0 is the base trunk.
+    adapters: std.AutoHashMapUnmanaged(u64, *AdapterSet) = .empty,
+    /// Cached runtime-set bytes (launch set already counted in the load measure): host-thread safe.
+    live_bytes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    /// The launch adapter's set id: pinned and never counted toward the runtime cap.
+    launch_id: u64 = 0,
+    /// The adapter the current forward applies (set by `activateAdapter`).
+    active_adapter: ?*AdapterSet = null,
+    /// A batched forward's per-row adapter ids (`Forward.adapter_ids`), rows grouped by id; empty = one adapter.
+    row_adapter_ids: []const u64 = &.{},
+    /// A per-row delta's parts stay alive until the forward ends: the concatenated result is lazy over them, so
+    /// freeing them at the helper's exit would leave a dangling graph.
+    row_delta_parts: std.ArrayList(mlx.mlx_array) = .empty,
+    /// Loads an adapter on demand (the plugin sets it); null refuses nonzero ids.
+    adapter_loader: ?*const fn (*Trunk, u64) anyerror!void = null,
+    adapter_clock: u64 = 0,
+
     /// The final hyper-connection read, in place of `model.norm`.
     qwen4_mixer: HcWeights,
     /// The n-gram hash and the mmapped table (plus its GPU arm).
@@ -115,6 +291,8 @@ pub const Trunk = struct {
     ssm_row_map: mlx.mlx_array = .{ .ctx = null },
     ssm_state_cap: c_int = 0,
     solo_decode: bool = false,
+    /// The forward in flight's directional ablation (`Forward.ablation`), set by the plugin around it; borrowed.
+    ablation: ?*const Ablation = null,
     bits_cache: BitsCache = .{},
     /// Decode-only int8/nvfp4 copies of dense attention projections, by the weight's pointer (null = ineligible).
     attn_dq: std.AutoHashMapUnmanaged(usize, ?AttnDqCopy) = .empty,
@@ -186,6 +364,7 @@ pub const Trunk = struct {
     pub const hcSiluCallback = @import("hc.zig").hcSiluCallback;
     pub const hcWrite = @import("hc.zig").hcWrite;
     pub const hcWriteCallback = @import("hc.zig").hcWriteCallback;
+    pub const hcWriteAblated = @import("hc.zig").hcWriteAblated;
     pub const hcWriteOrDefer = @import("hc.zig").hcWriteOrDefer;
     // mtp.zig
     pub const HeadPlace = @import("mtp.zig").HeadPlace;
@@ -276,6 +455,14 @@ pub const Trunk = struct {
     pub const verifyFeatureEnabled = @import("trunk/linear.zig").verifyFeatureEnabled;
     pub const rowGroupServes = @import("trunk/linear.zig").rowGroupServes;
     pub const attnProj = @import("trunk/linear.zig").attnProj;
+    pub const addRowDeltas = @import("trunk/linear.zig").addRowDeltas;
+    pub const attnProjRows = @import("trunk/linear.zig").attnProjRows;
+    pub const addRowHeadDelta = @import("trunk/linear.zig").addRowHeadDelta;
+    pub const refForRow = @import("trunk/linear.zig").refForRow;
+    pub const refForRowMw = @import("trunk/linear.zig").refForRowMw;
+    pub const foldedFor = @import("trunk/linear.zig").foldedFor;
+    pub const projFor = @import("trunk/linear.zig").projFor;
+    pub const loraRefFor = @import("trunk/linear.zig").loraRefFor;
     pub const attnDqFor = @import("trunk/linear.zig").attnDqFor;
     pub const rmsNorm = @import("trunk/linear.zig").rmsNorm;
     pub const silu = @import("trunk/linear.zig").silu;
@@ -451,10 +638,256 @@ pub const Trunk = struct {
         self.compileQwen4Hc();
     }
 
+    /// The lm_head delta for request adapter `id`, or null for base/no-head adapters.
+    pub fn adapterHeadFor(self: *const Trunk, id: u64) ?lora.Ref {
+        if (id == 0 or id == lora.FORCE_BASE_ID) return null;
+        const set = self.adapters.get(id) orelse return null;
+        if (set.lm_head.at.ctx == null or set.lm_head.bt.ctx == null) return null;
+        return set.lm_head;
+    }
+
+    /// Loaded adapter-set bytes beyond the load's measure; pure cached read for admission/registry.
+    pub fn liveBytes(self: *const Trunk) u64 {
+        return self.live_bytes.load(.acquire);
+    }
+
+    /// The module name without a tensor suffix, so a quantized entry still matches its projection.
+    fn stripTensorSuffix(module: []const u8) []const u8 {
+        const suffixes = [_][]const u8{ ".weight", ".bias", ".scales", ".biases", ".qweight", ".qzeros", ".g_idx" };
+        for (suffixes) |s| if (std.mem.endsWith(u8, module, s)) return module[0 .. module.len - s.len];
+        return module;
+    }
+
+    /// Whether a layer's refs carry any trunk projection: every Ref field, so a new one is never missed.
+    fn layerLoraHasTrunk(row: LayerLora) bool {
+        inline for (@typeInfo(LayerLora).@"struct".field_names) |name| {
+            const T = @TypeOf(@field(row, name));
+            if (@typeInfo(T) == .optional) {
+                if (@typeInfo(T).optional.child != lora.Ref) continue;
+                if (@field(row, name)) |r| if (r.at.ctx != null) return true;
+            } else if (T == lora.Ref) {
+                if (@field(row, name).at.ctx != null) return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn registerAdapter(self: *Trunk, set: *AdapterSet) !void {
+        if (self.adapters.fetchRemove(set.id)) |old| {
+            if (old.value == self.active_adapter) {
+                self.active_adapter = null;
+                self.lm_head_lora = self.launch_lm_head;
+            }
+            if (old.value.pinned) {
+                // A head-only pinned adapter is the chat default; one naming any trunk projection stays decision-only.
+                var has_trunk = false;
+                if (set.attach) |*at| {
+                    for (at.ad.file.entries) |e| {
+                        const base = stripTensorSuffix(e.module);
+                        if (std.mem.endsWith(u8, base, "lm_head") or
+                            std.mem.endsWith(u8, base, "embed_tokens") or
+                            std.mem.endsWith(u8, base, "norm")) continue;
+                        has_trunk = true;
+                        break;
+                    }
+                }
+                if (!has_trunk) for (set.refs) |row| if (layerLoraHasTrunk(row)) {
+                    has_trunk = true;
+                    break;
+                };
+                // A mixed pinned adapter stays decision-only: chat runs the base trunk, so its head delta
+                // would apply to an unadapted trunk. The decision path reads set.lm_head directly.
+                self.launch_lm_head = if (!set.pinned) lora.no_ref else if (has_trunk) lora.no_ref else set.lm_head;
+                // The clear above dropped the replaced set's delta; a base forward still serves the recomputed
+                // launch head, so restore it while no adapter is active.
+                if (self.active_adapter == null) self.lm_head_lora = self.launch_lm_head;
+            }
+            if (!old.value.pinned) _ = self.live_bytes.fetchSub(old.value.bytes, .acq_rel);
+            old.value.deinit(self.allocator);
+            self.allocator.destroy(old.value);
+        }
+        try self.adapters.put(self.allocator, set.id, set);
+        if (!set.pinned) _ = self.live_bytes.fetchAdd(set.bytes, .acq_rel);
+    }
+
+    /// Make request adapter `id` active for the next forward, loading it on demand through the plugin's loader.
+    /// Returns whether an adapter is active (0 = base trunk); an unknown or unloadable id fails the forward.
+    pub fn activateAdapter(self: *Trunk, id: u64) !bool {
+        if (id == lora.FORCE_BASE_ID) {
+            self.active_adapter = null;
+            self.lm_head_lora = lora.no_ref;
+            return false;
+        }
+        if (id == 0) {
+            self.deactivateAdapter();
+            return false;
+        }
+        var set: *AdapterSet = undefined;
+        var loaded_new = false;
+        if (self.adapters.get(id)) |s| {
+            set = s;
+        } else {
+            const loader = self.adapter_loader orelse return error.UnknownAdapter;
+            try loader(self, id);
+            set = self.adapters.get(id) orelse return error.UnknownAdapter;
+            loaded_new = true;
+        }
+        self.adapter_clock += 1;
+        set.last_use = self.adapter_clock;
+        if (self.adapter_clock % TRAFFIC_LOG_EVERY == 0) self.logAdapterTraffic();
+        self.active_adapter = set;
+        self.lm_head_lora = set.lm_head;
+        // Only a newly loaded set can cross a cap: an already-resident activation walks nothing.
+        if (loaded_new) {
+            self.evictAdapters() catch |e| {
+                // A refused cap must not leave the adapter armed or the just-loaded set resident.
+                if (self.adapters.fetchRemove(id)) |removed| {
+                    if (!removed.value.pinned) _ = self.live_bytes.fetchSub(removed.value.bytes, .acq_rel);
+                    removed.value.deinit(self.allocator);
+                    self.allocator.destroy(removed.value);
+                }
+                self.active_adapter = null;
+                self.lm_head_lora = self.launch_lm_head;
+                return e;
+            };
+        }
+        return true;
+    }
+
+    /// Free the per-row delta parts a forward kept alive.
+    pub fn freeRowDeltaParts(self: *Trunk) void {
+        for (self.row_delta_parts.items) |p| _ = mlx.mlx_array_free(p);
+        self.row_delta_parts.clearRetainingCapacity();
+    }
+
+    /// Fold a hot adapter BETWEEN requests: the detector's decision, taken at a prompt forward. A fold re-rounds the
+    /// base, so it must never run mid-forward, and a set a live slot is decoding must not change under it.
+    /// `uses` and `window_uses` are incremented by the plugin's prompt-forward hook (`plugin.forward`), not here.
+    pub fn foldIfHot(self: *Trunk, set: *AdapterSet) void {
+        // Fold only when the requesting slot is the adapter's only holder: another slot decoding it would read stale KV.
+        if (set.folded != null or set.fold_refused or set.pinned or lora.runtimeAdapterPinCount(set.id) > 1) return;
+        if (set.uses < FOLD_AFTER_USES or !env.on(.MLX_SERVE_ADAPTER_FOLD)) return;
+        const before = set.bytes;
+        const folded_opt = @import("lora.zig").foldAttention(self, set) catch |e| switch (e) {
+            // A transient allocation failure retries on the next request; any other error is permanent.
+            error.OutOfMemory => return,
+            else => null,
+        };
+        if (folded_opt) |folded| {
+            set.folded = folded;
+            set.bytes = set.measureBytes();
+            // A fold that releases owned transposes can shrink the bill: guard the unsigned subtraction.
+            if (set.bytes > before) _ = self.live_bytes.fetchAdd(set.bytes - before, .acq_rel);
+            // Folded bytes join the resident bill: the cap is enforced right after, not only on a new load.
+            self.evictAdapters() catch |e| log.err("[adapter-traffic] fold eviction refused: {s}\n", .{@errorName(e)});
+            // The adapter's KV entries from before the fold are stale: bump the epoch so they never match again.
+            lora.bumpFoldEpoch(set.id);
+            log.info("[adapter-traffic] adapter {d}: folded after {d} requests ({d} bytes)\n", .{ set.id, set.uses, set.bytes });
+        } else set.fold_refused = true;
+    }
+
+    /// How often the detector reports: enough activations to show a hot adapter without a line per request.
+    const TRAFFIC_LOG_EVERY: u64 = 64;
+    /// Uses before an adapter's traffic justifies folding its targets into requantized copies.
+    const FOLD_AFTER_USES: u64 = 8;
+
+    /// Report per-adapter use over the requests so far: a hot adapter is the one worth folding or keeping resident,
+    /// a cold one is the one worth evicting.
+    fn logAdapterTraffic(self: *const Trunk) void {
+        var best_id: u64 = 0;
+        var best: u64 = 0;
+        var total: u64 = 0;
+        var it = self.adapters.valueIterator();
+        while (it.next()) |s| {
+            total += s.*.window_uses;
+            if (s.*.window_uses > best) {
+                best = s.*.window_uses;
+                best_id = s.*.id;
+            }
+        }
+        // The window is the requests since the last report; it resets here so a hot adapter shows a rate, not a lifetime sum.
+        // The resident bill rides the line: a fold or an eviction decision has its budget beside the traffic.
+        const live = self.live_bytes.load(.acquire);
+        if (best == 0) {
+            log.info("[adapter-traffic] window: {d} requests, hottest none, live={d}\n", .{ total, live });
+        } else {
+            log.info("[adapter-traffic] window: {d} requests, hottest {d} ({d}), live={d}\n", .{ total, best_id, best, live });
+        }
+        var reset = self.adapters.valueIterator();
+        while (reset.next()) |s| s.*.window_uses = 0;
+    }
+
+    /// Clear the active adapter after a forward; an lm_head-only launch adapter stays the default head delta.
+    pub fn deactivateAdapter(self: *Trunk) void {
+        self.active_adapter = null;
+        self.lm_head_lora = self.launch_lm_head;
+    }
+
+    /// Keep at most `MAX_LOADED_ADAPTERS` runtime sets resident (launch adapters and modules are pinned); an
+    /// evicted runtime adapter reloads from the registry on its next request.
+    fn evictAdapters(self: *Trunk) !void {
+        var runtime_sets: usize = 0;
+        var runtime_bytes: u64 = 0;
+        var count_it = self.adapters.valueIterator();
+        while (count_it.next()) |s| {
+            var launch_module = false;
+            for (lora.launchModules()) |m| if (m.id == s.*.id) {
+                launch_module = true;
+                break;
+            };
+            // Pinned sets are in use by live slots: the registry bounds them, the caps bound idle ones.
+            if (!launch_module and s.*.id != self.launch_id and !s.*.pinned and !lora.runtimeAdapterPinned(s.*.id)) {
+                runtime_sets += 1;
+                runtime_bytes += s.*.bytes;
+            }
+        }
+        while (runtime_sets > MAX_LOADED_ADAPTERS or runtime_bytes > MAX_ADAPTER_BYTES) {
+            var victim: ?u64 = null;
+            var oldest: u64 = std.math.maxInt(u64);
+            var it = self.adapters.iterator();
+            while (it.next()) |e| {
+                const s = e.value_ptr.*;
+                // A launch module's alias is a model of its own: a live slot may decode with it, so never evict it.
+                var launch_module = false;
+                for (lora.launchModules()) |m| if (m.id == s.id) {
+                    launch_module = true;
+                    break;
+                };
+                if (launch_module or s.id == self.launch_id) continue;
+                if (s == self.active_adapter or s.pinned or lora.runtimeAdapterPinned(s.id)) continue;
+                if (s.last_use < oldest) {
+                    oldest = s.last_use;
+                    victim = e.key_ptr.*;
+                }
+            }
+            const id = victim orelse break;
+            const removed = self.adapters.fetchRemove(id) orelse return error.TooManyAdapters;
+            const freed = removed.value.bytes;
+            // Shared-KV entries belong to the base namespace and outlive the adapter's weights: the helper moves the
+            // base epoch only when a shared or reuse-stale request could have put entries under it.
+            lora.evictAdapterEpoch(id);
+            if (!removed.value.pinned) _ = self.live_bytes.fetchSub(freed, .acq_rel);
+            removed.value.deinit(self.allocator);
+            self.allocator.destroy(removed.value);
+            runtime_sets -= 1;
+            runtime_bytes -= @min(runtime_bytes, freed);
+        }
+    }
+
     pub fn deinit(self: *Trunk) void {
+        self.lm_head_lora = lora.no_ref;
+        self.launch_lm_head = lora.no_ref;
+        {
+            var it = self.adapters.valueIterator();
+            while (it.next()) |set| {
+                // Unload/reload ends this identity's cache entries; a shared-written one also moves the base epoch.
+                lora.evictAdapterEpoch(set.*.id);
+                set.*.deinit(self.allocator);
+                self.allocator.destroy(set.*);
+            }
+            self.adapters.deinit(self.allocator);
+        }
         self.w8a8.deinit(self.allocator);
-        if (self.lm_head_lora.at.ctx != null) _ = mlx.mlx_array_free(self.lm_head_lora.at);
-        if (self.lm_head_lora.bt.ctx != null) _ = mlx.mlx_array_free(self.lm_head_lora.bt);
         if (self.verify_joined_logits.ctx != null) _ = mlx.mlx_array_free(self.verify_joined_logits);
         lane_qmm.release(@intFromPtr(self));
         inline for (.{ self.compiled_moe_routing, self.compiled_gdn_gate, self.compiled_hc_silu, self.compiled_hc_mix, self.compiled_hc_inj, self.compiled_hc_write, self.compiled_ple_gvn, self.compiled_ple_tail, self.compiled_moe_shared_tail }) |c| {
@@ -604,6 +1037,78 @@ test "qwen4_exp evalAndSettleStreamed: materializes lazy graph and invokes strea
     try testing.expectEqual(@as(usize, 1), State.settled);
 }
 
+test "trunk adapters: the runtime cap excludes launch modules, evicts the oldest unpinned, and refuses all-pinned" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    defer lora.setLaunch("", null, &.{});
+    var t: Trunk = undefined;
+    t.adapters = .empty;
+    t.active_adapter = null;
+    t.lm_head_lora = lora.no_ref;
+    t.launch_lm_head = lora.no_ref;
+    t.live_bytes = .init(0);
+    t.allocator = a;
+    defer {
+        var it = t.adapters.valueIterator();
+        while (it.next()) |s| {
+            s.*.deinit(a);
+            a.destroy(s.*);
+        }
+        t.adapters.deinit(a);
+    }
+    var sets: [9]*AdapterSet = undefined;
+    for (&sets, 0..) |*sp, i| {
+        sp.* = try a.create(AdapterSet);
+        sp.*.* = .{ .id = i + 1, .last_use = i + 1, .bytes = 100 };
+        try t.registerAdapter(sp.*);
+    }
+    // Nine unpinned runtime sets: the oldest is evicted down to the count cap.
+    try t.evictAdapters();
+    try testing.expectEqual(MAX_LOADED_ADAPTERS, t.adapters.count());
+    try testing.expect(t.adapters.get(1) == null);
+    try testing.expectEqual(@as(u64, MAX_LOADED_ADAPTERS * 100), t.liveBytes());
+    // Sets pinned by live slots are in use: the registry bounds them, the count cap does not evict them.
+    var it = t.adapters.valueIterator();
+    while (it.next()) |s| s.*.pinned = true;
+    const extra = try a.create(AdapterSet);
+    extra.* = .{ .id = 10, .last_use = 10, .bytes = 100, .pinned = true };
+    try t.registerAdapter(extra);
+    try t.evictAdapters();
+    try testing.expectEqual(MAX_LOADED_ADAPTERS + 1, t.adapters.count());
+}
+
+test "trunk adapters: the byte budget evicts the oldest expert-heavy set" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    defer lora.setLaunch("", null, &.{});
+    var t: Trunk = undefined;
+    t.adapters = .empty;
+    t.active_adapter = null;
+    t.lm_head_lora = lora.no_ref;
+    t.launch_lm_head = lora.no_ref;
+    t.live_bytes = .init(0);
+    t.allocator = a;
+    defer {
+        var it = t.adapters.valueIterator();
+        while (it.next()) |s| {
+            s.*.deinit(a);
+            a.destroy(s.*);
+        }
+        t.adapters.deinit(a);
+    }
+    var sets: [3]*AdapterSet = undefined;
+    for (&sets, 0..) |*sp, i| {
+        sp.* = try a.create(AdapterSet);
+        sp.*.* = .{ .id = i + 1, .last_use = i + 1, .bytes = 4 << 30 };
+        try t.registerAdapter(sp.*);
+    }
+    // Three 4 GiB sets exceed the 8 GiB budget: the oldest goes, leaving two.
+    try t.evictAdapters();
+    try testing.expectEqual(@as(usize, 2), t.adapters.count());
+    try testing.expect(t.adapters.get(1) == null);
+    try testing.expectEqual(MAX_ADAPTER_BYTES, t.liveBytes());
+}
+
 test "qwen4_exp bindRouted: refuses non-null gate/up expert projection scales" {
     // Bar: binding streamed routed experts refuses non-null gate/up projection scales by name.
     const testing = std.testing;
@@ -648,4 +1153,12 @@ test "qwen4_exp bindRouted: refuses non-null gate/up expert projection scales" {
         .experts = 4,
     };
     try testing.expectError(error.StreamedExpertScales, moe_block.bindRouted(&sm_up, r, 0));
+}
+
+test "stripTensorSuffix maps quantized entries to their module" {
+    try std.testing.expectEqualStrings("model.layers.0.mlp.down_proj", Trunk.stripTensorSuffix("model.layers.0.mlp.down_proj.qzeros"));
+    try std.testing.expectEqualStrings("model.layers.0.mlp.down_proj", Trunk.stripTensorSuffix("model.layers.0.mlp.down_proj.g_idx"));
+    try std.testing.expectEqualStrings("model.layers.0.mlp.down_proj", Trunk.stripTensorSuffix("model.layers.0.mlp.down_proj.qweight"));
+    try std.testing.expectEqualStrings("model.layers.0.input_layernorm", Trunk.stripTensorSuffix("model.layers.0.input_layernorm.weight"));
+    try std.testing.expectEqualStrings("model.layers.0.self_attn.q_proj", Trunk.stripTensorSuffix("model.layers.0.self_attn.q_proj"));
 }

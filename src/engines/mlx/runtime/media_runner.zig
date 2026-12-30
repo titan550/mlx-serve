@@ -95,7 +95,18 @@ pub fn runGenRequests(sch: *Scheduler, reqs: []*GenRequest) void {
     if (scheduler_mod.gen_yield_enabled) media_progress.genYield().* = &hook;
     // The whole estimated peak, though live memory already holds part of it: the side that
     // cannot OOM.
-    sch.gen_reserve_bytes = if (req.peak_bytes > 0) req.peak_bytes else scheduler_mod.mediaPeakFor(sch, req.model);
+    // Media merges run one after another (largest peak); a text-trunk decision merge prefills every prompt in
+    // one pass and holds every capture until scoring, so those peaks add up. A media decision plugin runs its
+    // jobs in sequence, so its peaks are a max too.
+    var items: [MAX_MERGED_WEIGHT]ReserveItem = undefined;
+    for (reqs, 0..) |r, i| {
+        const p = if (r.peak_bytes > 0) r.peak_bytes else scheduler_mod.mediaPeakFor(sch, r.model);
+        // Only a text-trunk job carries the host's joint head; a head an earlier pass loaded is resident now.
+        const hb = headReserveBytes(r);
+        // The peak came from submit-time geometry: subtract that basis, not a head recomputed now.
+        items[i] = .{ .peak = p, .decision = r.decision, .batched = r.merge != null and r.merge.?.batched, .own = p -| r.head_bytes, .head = hb };
+    }
+    sch.gen_reserve_bytes = mergeReserveFor(items[0..reqs.len]);
     defer {
         media_progress.genYield().* = null;
         media_progress.streamKeepalive().* = null;
@@ -161,6 +172,49 @@ fn genMemoryLimit(cuda: bool, est_peak: u64) ?usize {
     return if (cuda and est_peak > 0) @intCast(est_peak) else null;
 }
 
+/// One merged job's reserve inputs: its peak, whether it is a decision job, whether the pass batches it,
+/// its peak without the head bytes, and the head bytes it carries.
+const ReserveItem = struct { peak: u64, decision: bool, batched: bool, own: u64, head: u64 };
+
+/// The merged pass's reserve: media jobs run in sequence (largest peak), a batched decision pass sums its
+/// captures and adds one cold head, a sequential decision plugin takes the largest own peak.
+fn mergeReserveFor(items: []const ReserveItem) u64 {
+    var peak: u64 = 0;
+    var decision_sum: u64 = 0;
+    var decision_max: u64 = 0;
+    var head_once: u64 = 0;
+    for (items) |r| {
+        if (!r.decision) {
+            peak = @max(peak, r.peak);
+            continue;
+        }
+        if (r.batched) decision_sum +|= r.own else decision_max = @max(decision_max, r.own);
+        head_once = @max(head_once, r.head);
+    }
+    return @max(peak, @max(decision_max +| head_once, decision_sum +| head_once));
+}
+
+/// The cold head bytes a reserve carries: the submit-time peak's head term, else the selected head's
+/// file bytes ×2 (a slot freed between submit and run), never the model-level head's.
+fn headReserveBytes(r: *const GenRequest) u64 {
+    if (!r.decision_head) return 0;
+    // Re-stat the selected dir: a config edit between submit and run makes the warm slot stale, and
+    // acquireDecisionHead will free/reload it, so the reload must be reserved.
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const current = @import("../../../sdk/decision/head.zig").headStampKey(io, r.head_dir);
+    if (current == r.head_stamp_key and headResident(r.model, r.head_dir_hash, r.head_stamp_key)) return 0;
+    if (r.head_bytes > 0) return r.head_bytes;
+    return r.head_file_bytes *| 2;
+}
+
+/// Whether the SELECTED joint head is resident (published by the inference thread); a stamp mismatch
+/// (an in-place config edit) reads cold, so the reload is reserved.
+fn headResident(lm: *model_registry_mod.LoadedModel, dir_hash: u64, stamp_key: u64) bool {
+    const hr = model_registry_mod.head_resident_shared.get();
+    for (hr.models, hr.generations, hr.dir_hash, hr.stamp_key) |m, g, d, s| if (m.load(.acquire) == @intFromPtr(lm) and g.load(.acquire) == lm.load_generation and d.load(.acquire) == dir_hash and s.load(.acquire) == stamp_key) return true;
+    return false;
+}
+
 /// Clear MLX's allocator cache after a job holding `cached` bytes: always for
 /// media, from 256 MiB for decision jobs.
 fn shouldClearCache(decision: bool, cached: usize) bool {
@@ -204,6 +258,58 @@ test "runGenJobs: a latch the job raised is dropped, one from before the job sta
     runGenJobs(&reqs);
     var buf: [64]u8 = undefined;
     try testing.expectEqualStrings("earlier failure", mlx.takeError(&buf).?);
+}
+
+test "mergeReserveFor: batched decisions sum, sequential decisions max, media peaks max" {
+    const batched = [_]ReserveItem{
+        .{ .peak = 150, .decision = true, .batched = true, .own = 100, .head = 50 },
+        .{ .peak = 250, .decision = true, .batched = true, .own = 200, .head = 50 },
+    };
+    try testing.expectEqual(@as(u64, 350), mergeReserveFor(&batched));
+    const serial = [_]ReserveItem{
+        .{ .peak = 150, .decision = true, .batched = false, .own = 100, .head = 50 },
+        .{ .peak = 250, .decision = true, .batched = false, .own = 200, .head = 50 },
+    };
+    try testing.expectEqual(@as(u64, 250), mergeReserveFor(&serial));
+    const media = [_]ReserveItem{
+        .{ .peak = 500, .decision = false, .batched = false, .own = 500, .head = 0 },
+        .{ .peak = 300, .decision = false, .batched = false, .own = 300, .head = 0 },
+    };
+    try testing.expectEqual(@as(u64, 500), mergeReserveFor(&media));
+}
+
+test "headReserveBytes: the selected head's file bytes, never the model-level head" {
+    const model: *model_registry_mod.LoadedModel = @ptrFromInt(0x1000);
+    const noop = struct {
+        fn run(_: *anyopaque) void {}
+    };
+    var dummy: u8 = 0;
+    const cold = GenRequest{ .ctx = &dummy, .run = noop.run, .model = model, .decision_head = true, .head_file_bytes = 1000 };
+    try testing.expectEqual(@as(u64, 2000), headReserveBytes(&cold));
+    const peak = GenRequest{ .ctx = &dummy, .run = noop.run, .model = model, .decision_head = true, .head_bytes = 5000, .head_file_bytes = 1000 };
+    try testing.expectEqual(@as(u64, 5000), headReserveBytes(&peak));
+    const media = GenRequest{ .ctx = &dummy, .run = noop.run, .model = model };
+    try testing.expectEqual(@as(u64, 0), headReserveBytes(&media));
+}
+
+test "headReserveBytes: a stamp change between submit and run reserves the reload" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "joint_head_config.json", .data = "{\"hidden_size\":2048}" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(std.testing.io, &buf)];
+    const stamp = @import("../../../sdk/decision/head.zig").headStampKey(std.testing.io, dir);
+    const model: *model_registry_mod.LoadedModel = @ptrFromInt(0x1000);
+    const noop = struct {
+        fn run(_: *anyopaque) void {}
+    };
+    var dummy: u8 = 0;
+    // The submit-time stamp is stale (a config edit landed): the warm slot will be reloaded.
+    const raced = GenRequest{ .ctx = &dummy, .run = noop.run, .model = model, .decision_head = true, .head_dir = dir, .head_stamp_key = stamp +% 1, .head_file_bytes = 1000 };
+    try testing.expectEqual(@as(u64, 2000), headReserveBytes(&raced));
+    // A matching stamp but no published slot for this fake model is still cold.
+    const cold = GenRequest{ .ctx = &dummy, .run = noop.run, .model = model, .decision_head = true, .head_dir = dir, .head_stamp_key = stamp, .head_file_bytes = 1000 };
+    try testing.expectEqual(@as(u64, 2000), headReserveBytes(&cold));
 }
 
 test "genYieldEnabled: off on CUDA, on elsewhere" {

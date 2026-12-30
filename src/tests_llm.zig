@@ -19,7 +19,6 @@ export fn msv_test_process_init() void {
 
 test {
     _ = @import("test_process.zig");
-    _ = @import("host/media_jobs/plugin/clef_flip_test.zig");
     _ = @import("plugins/spark2_5/proof_test.zig");
     _ = @import("plugins/spark2_5/bases_test.zig");
     _ = @import("plugins/laguna/proof_test.zig");
@@ -88,5 +87,6 @@ test {
     _ = @import("plugins/qwen4_exp/qwen4_exp.zig");
     _ = @import("plugins/qwen4_exp/ple_gpu.zig");
     _ = @import("plugins/clef/clef.zig");
+    _ = @import("plugins/clef/flip_test.zig");
     _ = @import("plugins/clef/http_test.zig");
 }

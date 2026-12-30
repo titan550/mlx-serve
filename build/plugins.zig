@@ -50,11 +50,13 @@ pub fn generate(b: *std.Build, units: bool) []const []const u8 {
         f.* = std.mem.indexOf(u8, text, "\npub const plugin = ") != null;
         m.* = std.mem.indexOf(u8, text, ".kind = .media") != null;
     }
+    const pure_media = a.alloc(bool, split.plugins.len) catch @panic("OOM");
+    for (split.plugins, is_media, pure_media) |n, m, *p| p.* = m and !pluginUsesEngine(b, n);
     const full = renderFull(a, split.plugins, split.templates, jsons.items) catch @panic("OOM");
     const facade = renderFacade(a, units, split.plugins, in_config, jsons.items) catch @panic("OOM");
-    const test_core = renderTestCore(a, split.plugins, is_media, split.templates) catch @panic("OOM");
+    const test_core = renderTestCore(a, split.plugins, pure_media, split.templates) catch @panic("OOM");
     const test_core_llama = renderTestCoreLlama(a, split.plugins, is_media) catch @panic("OOM");
-    const test_media = renderTestMedia(a, split.plugins, is_media) catch @panic("OOM");
+    const test_media = renderTestMedia(a, split.plugins, is_media, pure_media) catch @panic("OOM");
     const test_stubs = renderTestStubs(a, split.plugins, is_media) catch @panic("OOM");
     for ([_][2][]const u8{
         .{ registry_full_path, full },
@@ -70,15 +72,39 @@ pub fn generate(b: *std.Build, units: bool) []const []const u8 {
     return split.plugins;
 }
 
-/// Pure-SDK media plugins compiled in `test-media` instead of `test-core` (every `.media` plugin except `clef`,
-/// whose forward reaches `engines/mlx`).
+/// True when a plugin's source reaches the MLX engine internals (an engine-dependent media plugin is compiled
+/// in `test-core`/`test-llm`, not `test-media`).
+fn pluginUsesEngine(b: *std.Build, name: []const u8) bool {
+    const io = b.graph.io;
+    const root = b.root.root_dir.handle;
+    var stack: std.ArrayList([]const u8) = .empty;
+    stack.append(b.allocator, b.fmt("{s}/{s}", .{ plugins_dir, name })) catch return false;
+    while (stack.pop()) |dir_path| {
+        var dir = root.openDir(io, dir_path, .{ .iterate = true }) catch continue;
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (it.next(io) catch continue) |e| {
+            if (e.kind == .directory) {
+                stack.append(b.allocator, b.fmt("{s}/{s}", .{ dir_path, e.name })) catch continue;
+            } else if (e.kind == .file and std.mem.endsWith(u8, e.name, ".zig")) {
+                const text = root.readFileAlloc(io, b.fmt("{s}/{s}", .{ dir_path, e.name }), b.allocator, .limited(1 << 20)) catch continue;
+                defer b.allocator.free(text);
+                if (std.mem.indexOf(u8, text, "@import(\"../../engines/") != null) return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// Pure-SDK media plugins compiled in `test-media` instead of `test-core` (every `.media` plugin whose source
+/// does not reach `engines/mlx`).
 pub fn pureMediaNames(b: *std.Build, plugin_names: []const []const u8) []const []const u8 {
     const a = b.allocator;
     const io = b.graph.io;
     const root = b.root.root_dir.handle;
     var out: std.ArrayList([]const u8) = .empty;
     for (plugin_names) |n| {
-        if (std.mem.eql(u8, n, "clef")) continue;
+        if (pluginUsesEngine(b, n)) continue;
         const text = root.readFileAlloc(io, b.fmt("{s}/{s}/config.zig", .{ plugins_dir, n }), a, .limited(1 << 20)) catch "";
         if (std.mem.indexOf(u8, text, ".kind = .media") != null) out.append(a, n) catch @panic("OOM");
     }
@@ -405,23 +431,19 @@ fn renderConfigs(a: std.mem.Allocator, out: *std.ArrayList(u8), configs: []const
     try out.appendSlice(a, "};\n");
 }
 
-fn isPureMedia(name: []const u8, is_media: bool) bool {
-    return is_media and !std.mem.eql(u8, name, "clef");
-}
-
-/// `registry_test_core.zig`: model plugins + clef + templates compiled in, pure-SDK media plugins exported as
-/// config-only tables so `test-core` links `registry.entries` without compiling media plugin bodies.
-fn renderTestCore(a: std.mem.Allocator, plugins: []const []const u8, is_media: []const bool, templates: []const []const u8) ![]u8 {
+/// `registry_test_core.zig`: model plugins, engine-dependent media plugins and templates compiled in, pure-SDK
+/// media plugins exported as config-only tables so `test-core` links `registry.entries` without compiling their bodies.
+fn renderTestCore(a: std.mem.Allocator, plugins: []const []const u8, pure_media: []const bool, templates: []const []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(a, header);
     try out.appendSlice(a, "pub const plugins = [_]type{\n");
-    for (plugins, is_media) |n, m| if (!isPureMedia(n, m)) try out.print(a, "    @import(\"{s}/plugin.zig\"),\n", .{n});
+    for (plugins, pure_media) |n, p| if (!p) try out.print(a, "    @import(\"{s}/plugin.zig\"),\n", .{n});
     try out.appendSlice(a, "};\npub const templates = [_]type{\n");
     for (templates) |n| try out.print(a, "    @import(\"{s}/plugin.zig\"),\n", .{n});
     try out.appendSlice(a, "};\npub const templates_names = [_][]const u8{\n");
     for (templates) |n| try out.print(a, "    \"{s}\",\n", .{n});
     try out.appendSlice(a, "};\nconst media_stubs = [_]type{\n");
-    for (plugins, is_media) |n, m| if (isPureMedia(n, m)) try out.print(a, "    @import(\"{s}/config.zig\"),\n", .{n});
+    for (plugins, pure_media) |n, p| if (p) try out.print(a, "    @import(\"{s}/config.zig\"),\n", .{n});
     try out.appendSlice(a,
         \\};
         \\pub const claimant_entries = @import("registry.zig").entries;
@@ -441,15 +463,15 @@ fn renderTestCore(a: std.mem.Allocator, plugins: []const []const u8, is_media: [
     return out.items;
 }
 
-/// `registry_test_media.zig`: pure-SDK media plugins compiled in, model plugins + clef exported as config-only tables
-/// so `test-media` links `registry.entries` without compiling LLM plugin bodies.
-fn renderTestMedia(a: std.mem.Allocator, plugins: []const []const u8, is_media: []const bool) ![]u8 {
+/// `registry_test_media.zig`: pure-SDK media plugins compiled in, model plugins and engine-dependent media plugins
+/// exported as config-only tables so `test-media` links `registry.entries` without compiling LLM plugin bodies.
+fn renderTestMedia(a: std.mem.Allocator, plugins: []const []const u8, is_media: []const bool, pure_media: []const bool) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(a, header);
     try out.appendSlice(a, "pub const plugins = [_]type{\n");
-    for (plugins, is_media) |n, m| if (isPureMedia(n, m)) try out.print(a, "    @import(\"{s}/plugin.zig\"),\n", .{n});
+    for (plugins, pure_media) |n, p| if (p) try out.print(a, "    @import(\"{s}/plugin.zig\"),\n", .{n});
     try out.appendSlice(a, "};\nconst media_stubs = [_]type{\n");
-    for (plugins, is_media) |n, m| if (m and !isPureMedia(n, m)) try out.print(a, "    @import(\"{s}/config.zig\"),\n", .{n});
+    for (plugins, is_media, pure_media) |n, m, p| if (m and !p) try out.print(a, "    @import(\"{s}/config.zig\"),\n", .{n});
     try out.appendSlice(a, "};\nconst model_stubs = [_]type{\n");
     for (plugins, is_media) |n, m| if (!m) try out.print(a, "    @import(\"{s}/config.zig\"),\n", .{n});
     try out.appendSlice(a,
@@ -730,15 +752,16 @@ test "build plugins: split test registries partition every plugin without overla
     const a = arena.allocator();
     const names = [_][]const u8{ "clef", "flux2", "kokoro", "qwen3" };
     const media = [_]bool{ true, true, true, false };
-    const core = try renderTestCore(a, &names, &media, &.{"_template"});
-    const med = try renderTestMedia(a, &names, &media);
-    // Core compiles model plugins + clef, stubs pure-SDK media configs.
+    const pure_media = [_]bool{ false, true, true, false };
+    const core = try renderTestCore(a, &names, &pure_media, &.{"_template"});
+    const med = try renderTestMedia(a, &names, &media, &pure_media);
+    // Core compiles model plugins and engine-dependent media plugins, stubs pure-SDK media configs.
     try testing.expect(std.mem.indexOf(u8, core, "@import(\"qwen3/plugin.zig\")") != null);
     try testing.expect(std.mem.indexOf(u8, core, "@import(\"clef/plugin.zig\")") != null);
     try testing.expect(std.mem.indexOf(u8, core, "@import(\"flux2/plugin.zig\")") == null);
     try testing.expect(std.mem.indexOf(u8, core, "@import(\"flux2/config.zig\")") != null);
     try testing.expect(std.mem.indexOf(u8, core, "@import(\"kokoro/config.zig\")") != null);
-    // Media compiles pure-SDK media plugins, stubs model + clef configs.
+    // Media compiles pure-SDK media plugins, stubs model and engine-dependent media configs.
     try testing.expect(std.mem.indexOf(u8, med, "@import(\"flux2/plugin.zig\")") != null);
     try testing.expect(std.mem.indexOf(u8, med, "@import(\"kokoro/plugin.zig\")") != null);
     try testing.expect(std.mem.indexOf(u8, med, "@import(\"qwen3/plugin.zig\")") == null);

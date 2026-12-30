@@ -51,10 +51,12 @@ pub const Override = struct {
     glp: ?[]const u8 = null,
     /// Never picked by automatic eviction once loaded (resident caps, idle sweep, RAM preflight).
     keep_resident: ?bool = null,
+    /// LOSSY: reuse cached K/V written under another adapter identity (opt-in; a hybrid model refuses it).
+    kv_reuse_stale: ?bool = null,
 
     pub fn isEmpty(o: Override) bool {
         return o.keep_resident == null and o.ctx_size == null and o.kv_quant == null and o.mtp == null and o.mtp_acceptance == null and
-            o.mtp_greedy_tail == null and o.int8_prefill == null and o.qwen4_w8a8 == null and o.lm_head_mxfp8 == null and o.ane == null and o.stream_experts == null and o.engine == null and o.chat_template_kwargs == null and o.config_overrides == null and o.drafter == null and o.loopcd == null and o.glp == null;
+            o.mtp_greedy_tail == null and o.int8_prefill == null and o.qwen4_w8a8 == null and o.lm_head_mxfp8 == null and o.ane == null and o.stream_experts == null and o.engine == null and o.chat_template_kwargs == null and o.config_overrides == null and o.drafter == null and o.loopcd == null and o.glp == null and o.kv_reuse_stale == null;
     }
 
     /// Whether the model runs on the Neural Engine: the engine setting's choice, else the `ane` switch.
@@ -261,6 +263,11 @@ fn fromValue(alloc: std.mem.Allocator, v: std.json.Value) Override {
         if (pin > 0) o.ctx_size = pin;
     }
     if (obj.get("kv_quant")) |k| o.kv_quant = kv_quant.KVQuantConfig.fromJsonValue(k);
+    if (obj.get("kv_reuse_stale")) |val| switch (val) {
+        .bool => o.kv_reuse_stale = val.bool,
+        // A typo'd setting must not silently read as false.
+        else => log.err("[settings] kv_reuse_stale must be a boolean\n", .{}),
+    };
     if (obj.get("mtp")) |m| switch (m) {
         .bool => |b| o.mtp = b,
         else => {},

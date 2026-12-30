@@ -69,6 +69,8 @@ pub fn batchedTickAction(cancelled: bool) BatchedTickAction {
 /// Per-request head (never qwen4's module-owned one), a GDN trunk with per-slot state
 /// the batched path merges, and a round that is actually speculating this tick.
 pub fn slotMtpGroupable(slot: *const Slot) bool {
+    // A per-request adapter row runs its own active trunk; keep the shared MTP group base-only.
+    if (@import("wiring.zig").perRequestAdapter(slot)) return false;
     if (!slot.allow_batch_mtp) return false;
     const gen = if (slot.legacy_gen) |*g| g else return false;
     if (!slot.enable_mtp or gen.mtp == null or gen.mtp_cache == null or !gen.has_last_hidden) return false;
@@ -1024,6 +1026,8 @@ fn verifyGroupMerged(sch: *Scheduler, states: []Generator.MtpRoundState, live: [
         ctxs[i] = &slot.legacy_gen.?.ctx;
         rope_offsets[i] = @intCast(slot.moe_seq_offset);
     }
+    // An ablated slot's writes are projected; a merged verify forward carries no ablation, so it verifies solo.
+    for (live) |slot| if (slot.legacy_gen.?.ctx.ablation != null) return false;
     if (!xfm.batchedGdnReady(ctxs)) return false;
 
     // [N, width] rows: each verify input right-padded with token 0 (never read past 1+m).

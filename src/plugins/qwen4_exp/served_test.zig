@@ -20,6 +20,9 @@ const MtpHeadRef = @import("../../engines/mlx/spec/mtp_head_ref.zig").MtpHeadRef
 const Tokenizer = @import("../../sdk/tokenizer/tokenizer.zig").Tokenizer;
 const Transformer = @import("../../engines/mlx/transformer.zig").Transformer;
 const ForwardCtx = @import("../../engines/mlx/forward_ctx.zig").ForwardCtx;
+const CaptureLayers = @import("../../engines/mlx/forward_ctx.zig").CaptureLayers;
+const AblationRequest = @import("../../sdk/request/ablation.zig").Request;
+const qwen4ReadF32 = @import("../../sdk/testing/parity.zig").qwen4ReadF32;
 const KVCache = @import("../../engines/mlx/kv/cache.zig").KVCache;
 const SSMCacheEntry = @import("../../engines/mlx/ssm/entry.zig").SSMCacheEntry;
 const ssmFreeSpecCapture = @import("../../engines/mlx/ssm/entry.zig").ssmFreeSpecCapture;
@@ -378,6 +381,119 @@ test "qwen4_exp served: greedy decode and MTP rounds emit the legacy tokens and 
     }
 }
 
+/// The largest |cos| between a stream of `streams` [B, S, hc*hidden] and its batch row's direction (one per row, or one
+/// for all).
+fn maxCos(streams: Array, dirs: []const []const f32) !f64 {
+    const v = try qwen4ReadF32(testing.allocator, streams, mlx.gpuStream());
+    defer testing.allocator.free(v);
+    const shape = mlx.getShape(streams);
+    const b: usize = @intCast(shape[0]);
+    const hidden = dirs[0].len;
+    const per_b = v.len / b;
+    var worst: f64 = 0;
+    for (0..b) |bi| {
+        const d = dirs[if (dirs.len == b) bi else 0];
+        var at: usize = bi * per_b;
+        while (at < (bi + 1) * per_b) : (at += hidden) {
+            var dot: f64 = 0;
+            var nn: f64 = 0;
+            for (v[at..][0..hidden], d) |x, y| {
+                dot += @as(f64, x) * y;
+                nn += @as(f64, x) * x;
+            }
+            if (nn > 0) worst = @max(worst, @abs(dot) / @sqrt(nn));
+        }
+    }
+    return worst;
+}
+
+const ablation_prompts = [_][]const i32{ &.{ 4, 8, 15, 16, 23, 42, 9, 10, 11 }, &.{ 42, 101, 7, 1, 2 } };
+
+/// Each prompt's unablated last stream 0, normalized: a write that skips the projection leaves a large cosine with it.
+fn ablationDirections(p: *Pair) ![2][]f32 {
+    const a = testing.allocator;
+    const x = &p.served;
+    var dirs: [2][]f32 = undefined;
+    var made: usize = 0;
+    errdefer for (dirs[0..made]) |d| a.free(d);
+    for (ablation_prompts, 0..) |pr, i| {
+        var s: Slot = undefined;
+        try s.init(p.scfg.num_hidden_layers);
+        defer s.deinit(x);
+        var g = ops.Graph.init(a, mlx.gpuStream());
+        defer g.deinit();
+        var last = mlx.mlx_array_new();
+        var all = mlx.mlx_array_new();
+        _ = try g.adopt(try x.forwardWithCaptureAll(&s.ctx, try tokens(&g, pr), &last, &all));
+        _ = try g.adopt(last);
+        const host = try qwen4ReadF32(testing.allocator, try g.adopt(all), mlx.gpuStream());
+        defer a.free(host);
+        const hidden: usize = p.scfg.hidden_size;
+        const row = host[(pr.len - 1) * p.scfg.hc_count * hidden ..][0..hidden];
+        var nn: f64 = 0;
+        for (row) |v| nn += @as(f64, v) * v;
+        dirs[i] = try a.alloc(f32, hidden);
+        made += 1;
+        for (dirs[i], row) |*o, v| o.* = @floatCast(v / @sqrt(nn));
+    }
+    return dirs;
+}
+
+test "qwen4_exp served: an ablated slot's streams keep no component along its direction, on every forward path" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const p = try Pair.open(.q4, 61);
+    defer p.close();
+    const x = &p.served;
+    const dirs = try ablationDirections(p);
+    defer for (dirs) |d| a.free(d);
+    const reqs = [_]AblationRequest{ .{ .direction = dirs[0], .strength = 1, .key = 11 }, .{ .direction = dirs[1], .strength = 1, .key = 12 } };
+    var slots: [2]Slot = undefined;
+    for (&slots, 0..) |*s, i| {
+        try s.init(p.scfg.num_hidden_layers);
+        s.ctx.ablation = reqs[i];
+    }
+    defer for (&slots) |*s| s.deinit(x);
+    var worst: f64 = 0;
+
+    // Serial prefill, every layer's stream captured, then a decode step and a verify block.
+    const layer_ids = [_]u32{ 0, 1, 2, 3 };
+    for (ablation_prompts, 0..) |pr, i| {
+        var g = ops.Graph.init(a, mlx.gpuStream());
+        defer g.deinit();
+        var outs: [layer_ids.len]Array = undefined;
+        for (&outs) |*o| o.* = mlx.mlx_array_new();
+        var cl: CaptureLayers = .{ .ids = &layer_ids, .out = &outs };
+        slots[i].ctx.capture_layers = &cl;
+        var last = mlx.mlx_array_new();
+        var all = mlx.mlx_array_new();
+        _ = try g.adopt(try x.forwardWithCaptureAll(&slots[i].ctx, try tokens(&g, pr), &last, &all));
+        slots[i].ctx.capture_layers = null;
+        _ = try g.adopt(last);
+        for (outs) |o| worst = @max(worst, try maxCos(try g.adopt(o), &.{dirs[i]}));
+        worst = @max(worst, try maxCos(try g.adopt(all), &.{dirs[i]}));
+    }
+    for ([_]struct { ids: []const i32, verify: bool }{ .{ .ids = &.{88}, .verify = false }, .{ .ids = &.{ 5, 61, 100 }, .verify = true } }) |st| {
+        var g = ops.Graph.init(a, mlx.gpuStream());
+        defer g.deinit();
+        slots[0].ctx.capture_ssm_seq = st.verify;
+        slots[0].ctx.spec_verify = st.verify;
+        defer {
+            slots[0].ctx.capture_ssm_seq = false;
+            slots[0].ctx.spec_verify = false;
+        }
+        var last = mlx.mlx_array_new();
+        var all = mlx.mlx_array_new();
+        _ = try g.adopt(try x.forwardWithCaptureAll(&slots[0].ctx, try tokens(&g, st.ids), &last, &all));
+        _ = try g.adopt(last);
+        worst = @max(worst, try maxCos(try g.adopt(all), &.{dirs[0]}));
+    }
+
+    // bf16 rounding leaves a few thousandths; a write that skips the projection leaves tenths.
+    try testing.expect(worst <= 0.02);
+}
+
+
 test "qwen4_exp served: an image prompt (M-RoPE table, rows spliced across a chunk boundary) equals the legacy path" {
     if (mlx.noGpuBackend()) return error.SkipZigTest;
     const a = testing.allocator;
@@ -660,7 +776,6 @@ test "qwen4_exp served: row-axis batched MTP head (N=6, variable widths) matches
 
 const glp_mod = @import("../../sdk/weights/glp.zig");
 const parity = @import("../../sdk/testing/parity.zig");
-const CaptureLayers = @import("../../engines/mlx/forward_ctx.zig").CaptureLayers;
 
 /// A GLP vector steering `ids` with the unit rows `dirs` (`ids.len` rows of `width`).
 fn glpVector(ids: []const u32, width: usize, dirs: []const f32) glp_mod.Vector {
@@ -1231,7 +1346,7 @@ test "qwen4_exp served: --lora on lm_head — a zero B keeps every logit, a real
     }
     try testing.expectEqualSlices(f32, bare.items, zero.items);
 
-    // A real adapter moves the logits; an adapter naming a trunk projection refuses the load.
+    // A real adapter moves the logits; an adapter naming dense mlp.gate_proj is not a supported target.
     try writeAdapter(adir.dir, adapter_dir, "lm_head", 64, 128, false);
     const p = try Pair.openAdapted(.q4, 43, adapter_dir);
     defer p.close();
@@ -1255,6 +1370,8 @@ fn lmHeadLogits(p: *Pair, out: *std.ArrayList(f32)) !void {
     var slot: Slot = undefined;
     try slot.init(p.scfg.num_hidden_layers);
     defer slot.deinit(x);
+    // A `lora_per_request` plugin applies the launch adapter only when the request names it.
+    slot.ctx.adapter_id = lora.launchAdapterId(p.dir());
     for ([_][]const i32{ &.{ 4, 8, 15 }, &.{88}, &.{12} }) |step| {
         var g = ops.Graph.init(a, mlx.gpuStream());
         defer g.deinit();
@@ -1612,4 +1729,33 @@ test "qwen4_exp served: load refuses stream_experts on a tensor split" {
         try testing.expectEqual(abi.Verdict.Code.unsupported, why.code);
         try testing.expect(std.mem.indexOf(u8, why.why.slice(), "stream_experts") != null);
     }
+}
+
+test "qwen4_exp served: a trunk adapter on q_proj moves the logits" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    defer lora.setLaunch("", null, &.{});
+
+    var adir = testing.tmpDir(.{});
+    defer adir.cleanup();
+    var dirbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const adapter_dir = dirbuf[0..try adir.dir.realPath(testing.io, &dirbuf)];
+
+    var bare: std.ArrayList(f32) = .empty;
+    defer bare.deinit(a);
+    {
+        const p = try Pair.open(.q4, 43);
+        defer p.close();
+        try lmHeadLogits(p, &bare);
+    }
+
+    // Fixture geometry: hidden 64, 4 heads of 32, so q_proj carries queries + gate (256 rows).
+    // Layer 1 is a full-attention layer (full_attention_interval 2): layer 0 is the GDN arm.
+    try writeAdapter(adir.dir, adapter_dir, "model.layers.1.self_attn.q_proj", 64, 256, false);
+    const p = try Pair.openAdapted(.q4, 43, adapter_dir);
+    defer p.close();
+    var adapted: std.ArrayList(f32) = .empty;
+    defer adapted.deinit(a);
+    try lmHeadLogits(p, &adapted);
+    try testing.expect(!std.mem.eql(f32, bare.items, adapted.items));
 }

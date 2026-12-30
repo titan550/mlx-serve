@@ -94,8 +94,7 @@ fn belongsToSuite(name: []const u8, media_plugins: []const u8) Suite {
     if (std.mem.startsWith(u8, name, "plugins.") or
         std.mem.startsWith(u8, name, "engines.mlx.plugin.proof") or
         std.mem.startsWith(u8, name, "engines.mlx.plugin.mlx_lm_configs_test.") or
-        std.mem.startsWith(u8, name, "engines.mlx.plugin.deepseek_test.") or
-        std.mem.startsWith(u8, name, "host.media_jobs.plugin.clef_flip_test."))
+        std.mem.startsWith(u8, name, "engines.mlx.plugin.deepseek_test."))
     {
         return .llm;
     }

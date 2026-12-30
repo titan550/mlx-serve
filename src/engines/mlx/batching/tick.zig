@@ -11,6 +11,7 @@ const ForwardCtx = transformer_mod.ForwardCtx;
 const group_cost_mod = @import("../spec/mtp_group_cost.zig");
 
 const MAX_BATCH_GROUP = @import("verdict.zig").MAX_BATCH_GROUP;
+const noteSerial = @import("verdict.zig").noteSerial;
 const runSingleDecodeTick = @import("../decode.zig").runSingleDecodeTick;
 const finishSlot = @import("../finish.zig").finishSlot;
 const finishSlotWithCommit = @import("../finish.zig").finishSlotWithCommit;
@@ -21,6 +22,8 @@ const Planner = @import("../spec/mtp_groups.zig").Planner;
 const plannerShape = @import("../spec/mtp_groups.zig").plannerShape;
 const tickPriceable = @import("../spec/mtp_groups.zig").tickPriceable;
 const plannerOutputClock = @import("../spec/wiring.zig").plannerOutputClock;
+const oneAdapter = @import("../batched/layered.zig").oneAdapter;
+const perRowAdapters = @import("../batched/layered.zig").perRowAdapters;
 
 pub fn runBatchedDecodeTick(sch: *Scheduler, active: []*Slot) !void {
     var inner_err: ?anyerror = null;
@@ -141,6 +144,16 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
         next_tokens[i] = gen.next_token_id;
         ctxs[i] = &gen.ctx;
     }
+    // A model that serves per-row adapter deltas takes the mixed group; every other one decodes each slot alone.
+    const per_row = if (batch[0].model.transformer) |xfm| perRowAdapters(xfm) else false;
+    if (!per_row) _ = oneAdapter(ctxs[0..live_n]) catch {
+        for (batch) |s| {
+            // The reason is why this tick went serial, not whether its decode succeeded.
+            noteSerial(sch, s, .mixed_adapter);
+            try runSingleDecodeTick(sch, s);
+        }
+        return;
+    };
 
     // Two batched kernels: the standard one, and the GatedDeltaNet twin for
     // hybrid trunks (qwen3_5 family). `batchedGdnReady` is the runtime half of
@@ -175,10 +188,28 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
         for (rows) |a| _ = mlx.mlx_array_free(a);
         allocator.free(rows);
     };
-    const logits_arr = if (use_gdn)
-        try xfm_ptr.forwardMoeBatchedDecode(next_tokens, ctxs, rope_offsets, if (want_hidden) &hidden_rows else null)
-    else
-        try xfm_ptr.forwardBatchedDecode(next_tokens, ctxs, rope_offsets);
+    const logits_arr = blk: {
+        const r = if (use_gdn)
+            xfm_ptr.forwardMoeBatchedDecode(next_tokens, ctxs, rope_offsets, if (want_hidden) &hidden_rows else null)
+        else
+            xfm_ptr.forwardBatchedDecode(next_tokens, ctxs, rope_offsets);
+        if (r) |v| break :blk v else |e| {
+            // A mixed group the plugin cannot serve per row decodes each slot on its own this tick. Only the
+            // adapter refusal takes this fallback: any other plugin refusal propagates as the tick's error.
+            if (e == error.AdapterMixed) {
+                for (batch) |s| {
+                    // The planner bookkeeping above ran before the forward: undo it and clear the flag the serial
+                    // tick re-reads, so one tick is not counted as both prime and plain.
+                    if (Planner.enabled() and s.legacy_gen.?.mtp_planner_owned) undoPlannerTick(&s.legacy_gen.?, s.mtp_plain_tick);
+                    s.mtp_plain_tick = false;
+                    noteSerial(sch, s, .mixed_adapter);
+                    try runSingleDecodeTick(sch, s);
+                }
+                return;
+            }
+            return e;
+        }
+    };
     defer {
         for (logits_arr) |a| _ = mlx.mlx_array_free(a);
         allocator.free(logits_arr);
@@ -318,6 +349,17 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
     }
 }
 
+/// Undo the planner bookkeeping a batched tick did before its forward. The serial fallback runs after that
+/// bookkeeping: without this, one tick counts as both a prime/plain record and a serial tick. Saturating, so a
+/// counter already at zero never wraps.
+fn undoPlannerTick(gen: *generate_mod.Generator, plain_tick: bool) void {
+    if (plain_tick) {
+        gen.mtp_planner_prime_ticks -|= 1;
+    } else {
+        gen.mtp_planner_plain_ticks -|= 1;
+    }
+}
+
 /// Select which same-tick finishers survive in a RAM-only hot cache without immediately evicting
 /// each other, sizing each eligible slot individually from newest to oldest.
 pub fn selectSameTickCommits(max_entries: u32, max_kv_bytes: u64, slot_bytes: []const u64, eligible: []const bool, out: []bool) void {
@@ -335,6 +377,23 @@ pub fn selectSameTickCommits(max_entries: u32, max_kv_bytes: u64, slot_bytes: []
         kept += 1;
         used_bytes +|= b;
     }
+}
+
+test "adapter fallback: undoing a tick's planner bookkeeping leaves it counted once" {
+    const testing = std.testing;
+    var gen: generate_mod.Generator = undefined;
+    gen.mtp_planner_plain_ticks = 3;
+    gen.mtp_planner_prime_ticks = 2;
+    undoPlannerTick(&gen, true);
+    try testing.expectEqual(@as(u32, 1), gen.mtp_planner_prime_ticks);
+    try testing.expectEqual(@as(u32, 3), gen.mtp_planner_plain_ticks);
+    undoPlannerTick(&gen, false);
+    try testing.expectEqual(@as(u32, 1), gen.mtp_planner_prime_ticks);
+    try testing.expectEqual(@as(u32, 2), gen.mtp_planner_plain_ticks);
+    // A counter already at zero never wraps.
+    gen.mtp_planner_prime_ticks = 0;
+    undoPlannerTick(&gen, true);
+    try testing.expectEqual(@as(u32, 0), gen.mtp_planner_prime_ticks);
 }
 
 test "selectSameTickCommits: sizes each slot individually so a large final finisher keeps smaller entries that fit" {

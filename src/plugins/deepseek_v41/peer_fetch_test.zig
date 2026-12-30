@@ -2704,7 +2704,14 @@ test "peer kv: the settings key moves with int8 prefill and the launch's adapter
     lane_qmm.setInt8Prefill(owner, false);
     try testing.expect(int8 != base);
 
-    lora_stack.setLaunch(h.entry.path, null, &.{.{ .alias = "pi", .path = "/adapters/pi", .id = 42 }});
+    // The launch namespace hashes a readable adapter identity; a fake path degrades to no namespace.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "adapter_config.json", .data = "{\"peft_type\":\"LORA\",\"r\":4,\"lora_alpha\":8,\"target_modules\":[\"q_proj\"]}" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "adapters.safetensors", .data = "stub" });
+    var abuf: [std.fs.max_path_bytes]u8 = undefined;
+    const adir = abuf[0..try tmp.dir.realPath(testing.io, &abuf)];
+    lora_stack.setLaunch(h.entry.path, null, &.{.{ .alias = "pi", .path = adir, .id = 42 }});
     defer lora_stack.setLaunch("", null, &.{});
     try testing.expect(peer_transfer.modelSettingsKey(h.entry, cfg, xfm) != base);
 }

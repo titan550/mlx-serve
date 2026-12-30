@@ -40,7 +40,7 @@ const postEvictionPrefillChunk = @import("scheduler/params.zig").postEvictionPre
 const adaptiveChunkWidthFor = @import("scheduler/params.zig").adaptiveChunkWidthFor;
 const Slot = @import("slot.zig").Slot;
 const dflashGateMinimum = @import("spec/dflash_gate.zig").dflashGateMinimum;
-const specInitWiring = @import("spec/wiring.zig").specInitWiring;
+const wiring_mod = @import("spec/wiring.zig");
 const publishLiveKvResidency = @import("step.zig").publishLiveKvResidency;
 const finish_mod = @import("finish.zig");
 const scheduler_mod = @import("scheduler.zig");
@@ -170,7 +170,7 @@ fn importModuleSnapshot(slot: *Slot, binding: prefix_cache_mod.ModuleBinding, ma
 /// takes nothing an earlier request left.
 fn respellPrompt(slot: *Slot, hc: *prefix_cache_mod.HotPrefixCache, xfm: *Transformer) bool {
     const tok = slot.model.tokenizer orelse return false;
-    const p = (hc.respellPrompt(slot.allocator, slot.full_prompt, slot.media, slot.has_tools, slot.cache.config, tok) catch null) orelse return false;
+    const p = (hc.respellPrompt(slot.allocator, slot.full_prompt, slot.media, slot.has_tools, slot.cache.config, slot.adapterNamespace(), tok) catch null) orelse return false;
     // Admission billed the prompt as sent plus `max_tokens` and checked the context: the respelling stays inside both.
     const billed = slot.full_prompt.len + slot.max_tokens;
     const context: usize = @import("admission/context.zig").getEffectiveContextLength(&xfm.config);
@@ -226,6 +226,9 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     slot.ctx.mrope_total = slot.mrope_total;
     slot.ctx.mrope_delta = slot.mrope_delta;
     slot.ctx.capture_hidden = null;
+    if (slot.capture_hidden) slot.ctx.capture_hidden_accumulate = true;
+    if (slot.capture_hidden) slot.ctx.capture_final_all = &slot.decision_final;
+    if (slot.capture_hidden) slot.ctx.skip_lm_head = true;
     slot.ctx.kv_attn_fused = slot.kv_attn_fused;
     slot.ctx.kv_attn_verify_fused = slot.kv_attn_verify_fused;
     if (slot.model.transformer) |xfm| try xfm.ssmGroupRelease(&slot.ctx);
@@ -252,7 +255,8 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         (intree.dsv4(slot.model.transformer.?) != null or intree.dsv41(slot.model.transformer.?) != null or plugin_driver.nativeDrafter(slot.model.transformer.?) != null);
     const module_spec_rollback = slot.model.transformer != null and
         slot.model.transformer.?.moduleStateSpecRollback();
-    const wiring = specInitWiring(
+    // One derivation site: decode reads the wiring stored by prefill.
+    const wiring = wiring_mod.specInitWiring(
         owns_module_state,
         module_spec_rollback,
         has_native_draft,
@@ -318,13 +322,17 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         @import("finish.zig").releasePluginSlot(slot);
         publishHotCacheResidency(sch);
     };
+    // A capture slot needs hidden rows for every prompt token: a restored prefix has KV/SSM but no hidden rows
+    // to hand the decision head, so it forwards the whole prompt cold.
     if (module_binding) |binding| {
-        hot_matched = @intCast(try restoreModulePrompt(sch, slot, binding));
-        prefill_tokens = slot.full_prompt[hot_matched..];
-        publishHotCacheResidency(sch);
+        if (!slot.capture_hidden) {
+            hot_matched = @intCast(try restoreModulePrompt(sch, slot, binding));
+            prefill_tokens = slot.full_prompt[hot_matched..];
+            publishHotCacheResidency(sch);
+        }
     } else {
         // DeepSeek-V4.1 keeps its own state: a prompt that extends its last one resumes there.
-        const resume_at = if (slot.ctx.ablation == null) plugin_driver.resumePrompt(xfm_ptr, &slot.ctx, slot.full_prompt, slot.vision_embeddings) else null;
+        const resume_at = if (slot.ctx.ablation == null and !slot.capture_hidden) plugin_driver.resumePrompt(xfm_ptr, &slot.ctx, slot.full_prompt, slot.vision_embeddings) else null;
         const resumed: u64 = resume_at orelse 0;
         if (resumed > 0) {
             hot_matched = @intCast(resumed);
@@ -334,7 +342,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         }
     }
     if (module_binding == null) if (slot.prefix_cache) |hc| {
-        if (hot_matched == 0 and !slot.sampling.repeats() and !slot.skip_prefix_cache and slot.cache_variant == 0 and slot.mrope_pos == null and respellPrompt(slot, hc, xfm_ptr))
+        if (hot_matched == 0 and !slot.sampling.repeats() and !slot.skip_prefix_cache and slot.cache_variant == 0 and slot.mrope_pos == null and !slot.capture_hidden and respellPrompt(slot, hc, xfm_ptr))
             prefill_tokens = slot.full_prompt;
         {
             // Only build a restore target when this request will actually
@@ -369,10 +377,13 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 slot.full_prompt,
                 slot.has_tools,
                 slot.media,
+                slot.adapterNamespace(),
                 if (dfl_target) |*dc| .{ .cache = &dc.cache, .base_pos = &dfl_base } else null,
                 if (mtp_kv) |k| .{ .cache = k, .base_pos = &mtp_base, .head = mtp_head, .tail_hidden = &mtp_tail } else null,
                 @intFromPtr(slot),
-                slot.skip_prefix_cache or slot.cache_variant != 0,
+                // An adapter slot's variant keys its entries apart; it still reads and commits under its namespace.
+                slot.skip_prefix_cache or slot.capture_hidden or
+                    (slot.cache_variant != 0 and !slot.isAdapterRequest()),
             ) catch |err| blk: {
                 log.warn("[hot-cache] lookup failed: {s} — proceeding with cold prefill\n", .{@errorName(err)});
                 break :blk prefix_cache_mod.LookupResult{ .matched = 0, .full_match = false };

@@ -20,6 +20,30 @@ const Stream = @import("stream.zig").Stream;
 pub const Slot = handles.Slot;
 pub const Err = ?[]const u8;
 
+/// One prompt of a batched decision prefill: the engine writes its post-mixer hidden `[1, L, H]` into `out`.
+pub const DecisionPrompt = struct {
+    ids: []const u32,
+    out: *mlx.mlx_array,
+    /// Request-level adapter id (`0` = base trunk; launch or runtime registry id otherwise).
+    adapter_id: u64 = 0,
+    /// Base-namespace epoch captured when the adapter identity was resolved.
+    adapter_base_epoch: ?u64 = null,
+};
+
+/// Engine-owned tensors a decision score needs, without opening the engine's Transformer.
+pub const DecisionTarget = struct {
+    stream: mlx.mlx_stream,
+    lm_head_w: mlx.mlx_array,
+    lm_head_s: mlx.mlx_array,
+    lm_head_b: mlx.mlx_array,
+};
+
+/// A request adapter's lm_head delta, borrowed for the duration of the inference-thread decision pass.
+pub const DecisionAdapterHead = struct {
+    at: mlx.mlx_array = .{ .ctx = null },
+    bt: mlx.mlx_array = .{ .ctx = null },
+};
+
 pub const Api = struct {
     /// The context a model advertises and the admission guard (`abi.Admission`).
     admission: *const abi_engine.Admission,
@@ -44,8 +68,16 @@ pub const Api = struct {
     unload_resident: *const fn (*LoadedModel) void,
     holds_pair: *const fn ([]const u8) bool,
     hot_cache_bytes: *const fn (*const LoadedModel) u64,
+    /// Dynamic plugin-owned resident bytes (adapter sets, plugin caches): cached, pure read.
+    live_bytes: *const fn (*const LoadedModel) u64,
     // ── GPU-thread jobs
     run_generation: *const fn (*Scheduler, *requests.GenRequest) Err,
+    /// Run N decision prompts in one batched prefill pass, each `out` receiving its post-mixer hidden.
+    run_decision_prefills: *const fn (*Scheduler, []const DecisionPrompt, *const ModelConfig, *LoadedModel) Err,
+    /// The hidden-state stream and head tensors a loaded transformer exposes to the decision head.
+    decision_target: *const fn (*const LoadedModel) ?DecisionTarget,
+    /// The selected adapter's lm_head ref for decision scoring; null on success, else the error's name.
+    decision_adapter_head: *const fn (*const LoadedModel, u64, *DecisionAdapterHead) Err,
     compute_embeddings: *const fn (*Scheduler, *requests.EmbedRequest, *[][]f32) Err,
     encode_vision: *const fn (*Scheduler, *requests.VisionEncodeRequest, *mlx.mlx_array) Err,
     export_cache: *const fn (*Scheduler, *requests.CacheExportRequest) Err,

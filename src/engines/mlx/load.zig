@@ -1058,6 +1058,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
 
     sch.registry.mutex.lockUncancelable(sch.io);
     entry.bytes_live = bytes_live;
+    entry.load_generation +%= 1;
     sch.registry.markReadyLocked(entry, bytes_resident);
     sch.registry.mutex.unlock(sch.io);
     warm_requests.owe(sch, entry, warm_marker, verify_rows, chat);

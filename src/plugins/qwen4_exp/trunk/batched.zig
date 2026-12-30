@@ -15,6 +15,7 @@ const SSMCacheEntry = @import("../../../engines/mlx/ssm/entry.zig").SSMCacheEntr
 const ssmFreeSpecCapture = @import("../../../engines/mlx/ssm/entry.zig").ssmFreeSpecCapture;
 const group = @import("../../../engines/mlx/ssm/group.zig");
 const sliceBatchRows = @import("../../../engines/mlx/batched/layered.zig").sliceBatchRows;
+const oneAdapter = @import("../../../engines/mlx/batched/layered.zig").oneAdapter;
 
 var decode_logged = false;
 var verify_rows_logged: c_int = 0;
@@ -23,6 +24,8 @@ var verify_rows_logged: c_int = 0;
 /// pre-mixer stream row) the caller owns.
 pub fn forwardMoeBatchedDecode(self: *Trunk, next_tokens: []const u32, ctxs: []const *ForwardCtx, rope_offsets: []const u32, hidden_rows: ?*?[]mlx.mlx_array) ![]mlx.mlx_array {
     std.debug.assert(next_tokens.len == ctxs.len);
+    // A model serving per-row adapter deltas takes a mixed group; every other one refuses it here.
+    if (!(if (self.config.plugin) |p| p.parsed.caps.adapter_rows else false)) _ = try oneAdapter(ctxs);
     if (!decode_logged) {
         decode_logged = true;
         log.info("[batched] gdn batched decode engaged (slots={d})\n", .{next_tokens.len});

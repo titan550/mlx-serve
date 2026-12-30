@@ -429,6 +429,9 @@ const Entry = struct {
     /// Workload the request belonged to (`server.requestCacheKey`, 0 = anonymous).
     /// Eviction is fair across keys: the key holding the most entries pays first.
     cache_key: u64 = 0,
+    /// Runtime adapter namespace the K/V was computed under (0 = base trunk). A lookup
+    /// matches only its own namespace, so an adapter never restores another's rows.
+    adapter_id: u64 = 0,
     /// `boundary.id` of a module entry's prefix key and tokens: how a session's tip names it.
     boundary: u64 = 0,
     /// A text entry's X-Session-Key (`tagSession`), 0 when untagged: a session export sends its newest (`kvSessionMatch`).
@@ -1514,10 +1517,11 @@ pub const HotPrefixCache = struct {
         has_tools: bool,
         media: []const MediaSpan,
         quant_config: kv_quant.KVQuantConfig,
+        adapter_id: u64,
         require_ssm_checkpoint: bool,
         probe: ?*MatchProbe,
     ) ?struct { idx: usize, shared: usize } {
-        const m = self.findBestRestorableMatchWithModule(prompt_ids, has_tools, media, quant_config, require_ssm_checkpoint, probe, null) orelse return null;
+        const m = self.findBestRestorableMatchWithModule(prompt_ids, has_tools, media, quant_config, adapter_id, require_ssm_checkpoint, probe, null) orelse return null;
         return .{ .idx = m.idx, .shared = m.shared };
     }
 
@@ -1527,6 +1531,7 @@ pub const HotPrefixCache = struct {
         has_tools: bool,
         media: []const MediaSpan,
         quant_config: kv_quant.KVQuantConfig,
+        adapter_id: u64,
         require_ssm_checkpoint: bool,
         probe: ?*MatchProbe,
         module_request: ?ModuleRequest,
@@ -1540,6 +1545,7 @@ pub const HotPrefixCache = struct {
             if (e.checked_out_by != null) continue;
             if (e.has_tools != has_tools) continue;
             if (!std.meta.eql(e.quant_config, quant_config)) continue;
+            if (e.adapter_id != adapter_id) continue;
 
             const max_shared = @min(e.tokens.len, prompt_ids.len, mediaSharedBound(e.media, media));
             const shared = token_scan.commonPrefixLen(u32, e.tokens[0..max_shared], prompt_ids);
@@ -1627,7 +1633,7 @@ pub const HotPrefixCache = struct {
         const binding = request.binding;
         const media_rows = request.media_rows;
         var best: ?ModuleMatch = null;
-        if (self.findBestRestorableMatchWithModule(prompt_ids, has_tools, media, quant_config, false, null, request)) |m| {
+        if (self.findBestRestorableMatchWithModule(prompt_ids, has_tools, media, quant_config, 0, false, null, request)) |m| {
             const e = &self.entries.items[m.idx];
             best = .{ .entry_id = e.id, .n = m.shared, .prefix_key = e.module.?.prefix_key, .cut = m.cut };
         }
@@ -2200,8 +2206,8 @@ pub const HotPrefixCache = struct {
     /// Tokens a RAM restore would cover for a text prompt, read without touching any state. A
     /// pre-filter only: the SSD tier, a lien, a QSA gap or a checkout taken since can still change
     /// what the real lookup restores.
-    pub fn peekMatchedTokens(self: *const HotPrefixCache, prompt_ids: []const u32, has_tools: bool, quant_config: kv_quant.KVQuantConfig, require_ssm_checkpoint: bool) usize {
-        const m = self.findBestRestorableMatch(prompt_ids, has_tools, &.{}, quant_config, require_ssm_checkpoint, null) orelse return 0;
+    pub fn peekMatchedTokens(self: *const HotPrefixCache, prompt_ids: []const u32, has_tools: bool, quant_config: kv_quant.KVQuantConfig, adapter_id: u64, require_ssm_checkpoint: bool) usize {
+        const m = self.findBestRestorableMatch(prompt_ids, has_tools, &.{}, quant_config, adapter_id, require_ssm_checkpoint, null) orelse return 0;
         if (!require_ssm_checkpoint) return m.shared;
         const cps = self.entries.items[m.idx].ssm_checkpoints orelse return 0;
         const cp = highestCheckpointAtOrBelow(cps, m.shared) orelse return 0;
@@ -2214,7 +2220,7 @@ pub const HotPrefixCache = struct {
     /// engine owns its KV sends (`peer_kv`). A hybrid's length is its checkpoint's, the state that restores there,
     /// sent with up to `keep - 1` checkpoints before it.
     pub fn kvExportMatch(self: *const HotPrefixCache, prompt_ids: []const u32, has_tools: bool, quant_config: kv_quant.KVQuantConfig, hybrid: bool, keep: usize) ?KvExportMatch {
-        const m = self.findBestRestorableMatch(prompt_ids, has_tools, &.{}, quant_config, hybrid, null) orelse return null;
+        const m = self.findBestRestorableMatch(prompt_ids, has_tools, &.{}, quant_config, 0, hybrid, null) orelse return null;
         const e = &self.entries.items[m.idx];
         var n = m.shared;
         var cps: []const SSMCheckpoint = &.{};
@@ -2260,18 +2266,19 @@ pub const HotPrefixCache = struct {
         return pos > 0 and pos <= tail.step and pos >= tail.ringFloor();
     }
 
-    fn findBestMatch(self: *const HotPrefixCache, prompt_ids: []const u32, has_tools: bool, media: []const MediaSpan, quant_config: kv_quant.KVQuantConfig) ?struct { idx: usize, shared: usize } {
-        const match = self.findBestRestorableMatch(prompt_ids, has_tools, media, quant_config, false, null) orelse return null;
+    fn findBestMatch(self: *const HotPrefixCache, prompt_ids: []const u32, has_tools: bool, media: []const MediaSpan, quant_config: kv_quant.KVQuantConfig, adapter_id: u64) ?struct { idx: usize, shared: usize } {
+        const match = self.findBestRestorableMatch(prompt_ids, has_tools, media, quant_config, adapter_id, false, null) orelse return null;
         return .{ .idx = match.idx, .shared = match.shared };
     }
 
     /// `respell` the prompt against the RAM entry it follows furthest, when it leaves that entry inside it.
-    pub fn respellPrompt(self: *const HotPrefixCache, allocator: std.mem.Allocator, prompt_ids: []const u32, media: []const MediaSpan, has_tools: bool, quant_config: kv_quant.KVQuantConfig, spelling: anytype) !?Respelled {
+    pub fn respellPrompt(self: *const HotPrefixCache, allocator: std.mem.Allocator, prompt_ids: []const u32, media: []const MediaSpan, has_tools: bool, quant_config: kv_quant.KVQuantConfig, adapter_id: u64, spelling: anytype) !?Respelled {
         var best: ?*const Entry = null;
         var best_shared: usize = 0;
         for (self.entries.items) |*e| {
             if (e.checked_out_by != null or e.module != null or e.has_tools != has_tools) continue;
             if (!std.meta.eql(e.quant_config, quant_config)) continue;
+            if (e.adapter_id != adapter_id) continue;
             const shared = std.mem.indexOfDiff(u32, e.tokens, prompt_ids) orelse return null;
             if (mediaSharedBound(e.media, media) < shared) continue;
             if (shared > best_shared) {
@@ -2309,6 +2316,7 @@ pub const HotPrefixCache = struct {
             prompt_ids,
             has_tools,
             media,
+            0,
             dflash_target,
             mtp_target,
             null,
@@ -2338,6 +2346,7 @@ pub const HotPrefixCache = struct {
             prompt_ids,
             has_tools,
             media,
+            0,
             dflash_target,
             mtp_target,
             slot_id,
@@ -2354,6 +2363,7 @@ pub const HotPrefixCache = struct {
         prompt_ids: []const u32,
         has_tools: bool,
         media: []const MediaSpan,
+        adapter_id: u64,
         dflash_target: ?DflashTarget,
         mtp_target: ?DflashTarget,
         /// Restore by move: non-null opts this request into the checkout (the caller promises
@@ -2375,6 +2385,7 @@ pub const HotPrefixCache = struct {
             has_tools,
             media,
             target_cache.config,
+            adapter_id,
             target_ssm_entries != null,
             &probe,
         );
@@ -2384,6 +2395,9 @@ pub const HotPrefixCache = struct {
         // the tier persists per-position SSM checkpoints beside the KV chunks
         // and restores both.
         if (self.disk) |*d| disk: {
+            // A runtime adapter's rows are not the base trunk's, and the tier's identity
+            // carries no per-request adapter: adapter entries stay RAM-only.
+            if (adapter_id != 0) break :disk;
             // v9: the tier's records are (tokens, spans). The clamp moved
             // per-entry — `bestMatch` bounds each candidate at
             // `mediaSharedBound(entry.media, media)`: a request whose spans
@@ -3289,7 +3303,7 @@ pub const HotPrefixCache = struct {
         dflash: ?DflashCommit,
         mtp: ?DflashCommit,
     ) !CommitStatus {
-        return self.commitWithMediaState(source_cache, tokens, has_tools, media, 0, ssm_cps, dflash, mtp, tokens.len, null);
+        return self.commitWithMediaState(source_cache, tokens, has_tools, media, 0, 0, ssm_cps, dflash, mtp, tokens.len, null);
     }
 
     /// `prompt_len` is the committing request's PROMPT length inside `tokens`
@@ -3304,6 +3318,7 @@ pub const HotPrefixCache = struct {
         has_tools: bool,
         media: []const MediaSpan,
         cache_key: u64,
+        adapter_id: u64,
         ssm_cps: ?[]SSMCheckpoint,
         dflash: ?DflashCommit,
         mtp: ?DflashCommit,
@@ -3326,7 +3341,7 @@ pub const HotPrefixCache = struct {
         const disk_spec = eff_media.len == 0;
 
         // Record what the live cache holds now, before any byte-budget trim.
-        if (self.ssd_first and self.disk != null and disk_tokens.len > 0) {
+        if (self.ssd_first and self.disk != null and adapter_id == 0 and disk_tokens.len > 0) {
             self.capturePendingDisk(source_cache, disk_tokens, has_tools, disk_media, ssm_cps, if (disk_spec) dflash else null, if (disk_spec) mtp else null);
         }
         // The record shares the live KV; on an error return nothing consumes it and the slot's
@@ -3354,6 +3369,7 @@ pub const HotPrefixCache = struct {
             if (e.has_tools != has_tools) continue;
             if (mediaSharedBound(e.media, eff_media) < e.tokens.len) continue;
             if (!std.meta.eql(e.quant_config, quant_config)) continue;
+            if (e.adapter_id != adapter_id) continue;
             if (e.tokens.len <= tokens.len) {
                 if (std.mem.eql(u32, e.tokens, tokens[0..e.tokens.len])) {
                     replace_idx = i;
@@ -3742,6 +3758,7 @@ pub const HotPrefixCache = struct {
             e.has_tools = has_tools;
             e.media = media_owned;
             e.cache_key = cache_key;
+            e.adapter_id = adapter_id;
             e.quant_config = quant_config;
             e.kv_bytes = new_kv_bytes + merged_ssm_bytes + new_dflash_bytes + new_mtp_bytes;
             e.ssm_checkpoints = merged_cps;
@@ -3756,7 +3773,7 @@ pub const HotPrefixCache = struct {
             e.arc_list = .frequent;
             e.last_used = self.bumpCounter();
             e.touched_ms = crt.monotonicMs();
-            e.disk_dirty = self.disk != null;
+            e.disk_dirty = self.disk != null and adapter_id == 0;
             self.current_kv_bytes += e.kv_bytes;
             // Inherited SSM checkpoints can make a replacement larger than
             // `new_bytes`, so enforce the cap again on the final entry — but
@@ -3806,6 +3823,7 @@ pub const HotPrefixCache = struct {
             .has_tools = has_tools,
             .media = media_owned,
             .cache_key = cache_key,
+            .adapter_id = adapter_id,
             .snapshot = new_snap,
             .id = self.bumpCounter(),
             .last_used = self.bumpCounter(),
@@ -3819,7 +3837,7 @@ pub const HotPrefixCache = struct {
             .dflash_bytes = new_dflash_bytes,
             .mtp = new_mtp,
             .mtp_bytes = new_mtp_bytes,
-            .disk_dirty = self.disk != null,
+            .disk_dirty = self.disk != null and adapter_id == 0,
         }) catch |err| {
             self.allocator.free(tokens_owned);
             self.allocator.free(media_owned);
@@ -5514,30 +5532,32 @@ test "HotPrefixCache: findBestMatch returns longest shared prefix" {
 
     // Looking up [1,2,3,4,5,6] should match entry A (5 shared tokens).
     const lookup_ids = [_]u32{ 1, 2, 3, 4, 5, 6 };
-    const m = cache.findBestMatch(&lookup_ids, false, &.{}, kv_quant.KVQuantConfig.dense).?;
+    const m = cache.findBestMatch(&lookup_ids, false, &.{}, kv_quant.KVQuantConfig.dense, 0).?;
     try testing.expectEqual(@as(usize, 0), m.idx);
     try testing.expectEqual(@as(usize, 5), m.shared);
 
     // Looking up [1,2,3,9,9,9,7] should match entry B (6 shared).
     const lookup_ids2 = [_]u32{ 1, 2, 3, 9, 9, 9, 7 };
-    const m2 = cache.findBestMatch(&lookup_ids2, false, &.{}, kv_quant.KVQuantConfig.dense).?;
+    const m2 = cache.findBestMatch(&lookup_ids2, false, &.{}, kv_quant.KVQuantConfig.dense, 0).?;
     try testing.expectEqual(@as(usize, 1), m2.idx);
     try testing.expectEqual(@as(usize, 6), m2.shared);
 
     // has_tools mismatch returns null.
-    try testing.expectEqual(@as(?@TypeOf(m), null), cache.findBestMatch(&lookup_ids, true, &.{}, kv_quant.KVQuantConfig.dense));
+    try testing.expectEqual(@as(?@TypeOf(m), null), cache.findBestMatch(&lookup_ids, true, &.{}, kv_quant.KVQuantConfig.dense, 0));
     // A media item at row 0 matches only the same pixels, both ways.
     var k7 = [_]MediaSpan{.{ .start = 0, .key = 7 }};
-    try testing.expectEqual(@as(?@TypeOf(m), null), cache.findBestMatch(&lookup_ids, false, &k7, kv_quant.KVQuantConfig.dense));
+    try testing.expectEqual(@as(?@TypeOf(m), null), cache.findBestMatch(&lookup_ids, false, &k7, kv_quant.KVQuantConfig.dense, 0));
     cache.entries.items[0].media = &k7;
     // Text lookup falls through to entry B (3 shared); the keyed lookup gets A.
-    try testing.expectEqual(@as(usize, 1), cache.findBestMatch(&lookup_ids, false, &.{}, kv_quant.KVQuantConfig.dense).?.idx);
-    try testing.expectEqual(@as(usize, 0), cache.findBestMatch(&lookup_ids, false, &k7, kv_quant.KVQuantConfig.dense).?.idx);
+    try testing.expectEqual(@as(usize, 1), cache.findBestMatch(&lookup_ids, false, &.{}, kv_quant.KVQuantConfig.dense, 0).?.idx);
+    try testing.expectEqual(@as(usize, 0), cache.findBestMatch(&lookup_ids, false, &k7, kv_quant.KVQuantConfig.dense, 0).?.idx);
     cache.entries.items[0].media = &.{};
     // Scheme mismatch returns null — entries are dense, a query for affine
     // 4-bit cannot match (Wave 1.A: cross-scheme cache hits never happen).
-    try testing.expectEqual(@as(?@TypeOf(m), null), cache.findBestMatch(&lookup_ids, false, &.{}, kv_quant.KVQuantConfig.affine(4)));
+    try testing.expectEqual(@as(?@TypeOf(m), null), cache.findBestMatch(&lookup_ids, false, &.{}, kv_quant.KVQuantConfig.affine(4), 0));
 }
+
+
 
 test "HotPrefixCache: restore clamps an inflated snapshot to the matched length (gemma mask crash)" {
     // Root cause of the live gemma-4-26B-A4B crash (broadcast_shapes
@@ -6127,7 +6147,7 @@ test "HotPrefixCache: media spans bound the reusable prefix at the first differi
     const a = MediaSpan{ .start = 100, .key = 0xA };
     const b = MediaSpan{ .start = 300, .key = 0xB };
     // An item past the committed rows (a cancelled prefill) is not the entry's.
-    _ = try hc.commitWithMediaState(&cache, tokens[0..400], false, &.{ a, b, .{ .start = 450, .key = 0xC } }, 0, null, null, null, 400, null);
+    _ = try hc.commitWithMediaState(&cache, tokens[0..400], false, &.{ a, b, .{ .start = 450, .key = 0xC } }, 0, 0, null, null, null, 400, null);
     try testing.expectEqualSlices(MediaSpan, &.{ a, b }, hc.entries.items[0].media);
 
     const Case = struct { media: []const MediaSpan, want: usize };
@@ -6143,7 +6163,7 @@ test "HotPrefixCache: media spans bound the reusable prefix at the first differi
         var dst = try KVCache.init(testing.allocator, 2);
         defer dst.deinit();
         var moe: usize = 0;
-        const res = try hc.lookupAndRestoreWithMedia(&dst, &moe, null, s, &tokens, false, c.media, null, null, null, false);
+        const res = try hc.lookupAndRestoreWithMedia(&dst, &moe, null, s, &tokens, false, c.media, 0, null, null, null, false);
         try testing.expectEqual(c.want, res.matched);
     }
 
@@ -6153,7 +6173,7 @@ test "HotPrefixCache: media spans bound the reusable prefix at the first differi
     var cache2 = try KVCache.init(testing.allocator, 2);
     defer cache2.deinit();
     try testFillCache(&cache2, s, 2, 600);
-    const st2 = try hc2.commitWithMediaState(&cache2, &tokens, false, &.{ a, b }, 0, null, null, null, tokens.len, null);
+    const st2 = try hc2.commitWithMediaState(&cache2, &tokens, false, &.{ a, b }, 0, 0, null, null, null, tokens.len, null);
     try testing.expectEqual(@as(usize, 256), st2.ok); // 32 KB / 128 B rows
     try testing.expectEqualSlices(MediaSpan, &.{a}, hc2.entries.items[0].media);
 }
@@ -6201,7 +6221,7 @@ test "HotPrefixCache: media request restores the pre-media text prefix from SSD"
         var cache2 = try KVCache.init(testing.allocator, 2);
         defer cache2.deinit();
         var moe: usize = 0;
-        const res = try hc2.lookupAndRestoreWithMedia(&cache2, &moe, null, s, &tokens, false, &.{.{ .start = 400, .key = 0xDEAD }}, null, null, null, false);
+        const res = try hc2.lookupAndRestoreWithMedia(&cache2, &moe, null, s, &tokens, false, &.{.{ .start = 400, .key = 0xDEAD }}, 0, null, null, null, false);
         try testing.expect(!res.full_match);
         try testing.expectEqual(@as(usize, 400), res.matched);
         try testing.expectEqual(@as(usize, 400), cache2.step);
@@ -6421,6 +6441,40 @@ test "HotPrefixCache: invalidation propagates to the disk tier" {
     try testing.expect(!hc.disk_dirty);
 }
 
+test "HotPrefixCache: an adapter commit stays out of the SSD tier" {
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &buf);
+    const base = buf[0..root_len];
+
+    var tokens: [600]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-adapter", 0, 128);
+    defer hc.deinit();
+
+    var cache = try KVCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    try testFillCache(&cache, s, 1, 600);
+    const adapter_status = try hc.commitWithMediaState(&cache, &tokens, false, &.{}, 0, 7, null, null, null, tokens.len, null);
+    try testing.expect(adapter_status == .ok);
+    try testing.expectEqual(@as(usize, 1), hc.entryCount());
+    try testing.expect(!hc.entries.items[0].disk_dirty);
+
+    // Positive control: the same fixture persists a base-namespace commit, so the
+    // adapter assertion above is the namespace guard and not a dead disk path.
+    const base_status = try hc.commitWithMediaState(&cache, &tokens, false, &.{}, 0, 0, null, null, null, tokens.len, null);
+    try testing.expect(base_status == .ok);
+    try testing.expectEqual(@as(usize, 2), hc.entryCount());
+    try testing.expect(hc.entries.items[1].disk_dirty);
+    hc.flushPendingDisk(s);
+    try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+}
+
 test "HotPrefixCache: findBestMatch isolates affine 4-bit from affine 8-bit" {
     // Regression for the cross-bit-width hit that crashed SDPA in
     // tests/test_kv_quant_per_request.sh. With Entry.scheme tracking only
@@ -6446,14 +6500,52 @@ test "HotPrefixCache: findBestMatch isolates affine 4-bit from affine 8-bit" {
 
     const lookup_ids = [_]u32{ 1, 2, 3, 4, 5, 6 };
     // Matching config (affine 4) hits the entry.
-    const hit = cache.findBestMatch(&lookup_ids, false, &.{}, kv_quant.KVQuantConfig.affine(4)).?;
+    const hit = cache.findBestMatch(&lookup_ids, false, &.{}, kv_quant.KVQuantConfig.affine(4), 0).?;
     try testing.expectEqual(@as(usize, 0), hit.idx);
     try testing.expectEqual(@as(usize, 5), hit.shared);
     // Same Scheme (.affine) but different bits MUST NOT hit — that's the
     // cross-scheme buffer-layout crash this filter guards against.
-    try testing.expectEqual(@as(?@TypeOf(hit), null), cache.findBestMatch(&lookup_ids, false, &.{}, kv_quant.KVQuantConfig.affine(8)));
+    try testing.expectEqual(@as(?@TypeOf(hit), null), cache.findBestMatch(&lookup_ids, false, &.{}, kv_quant.KVQuantConfig.affine(8), 0));
     // Dense query against an affine entry: also null (existing guarantee).
-    try testing.expectEqual(@as(?@TypeOf(hit), null), cache.findBestMatch(&lookup_ids, false, &.{}, kv_quant.KVQuantConfig.dense));
+    try testing.expectEqual(@as(?@TypeOf(hit), null), cache.findBestMatch(&lookup_ids, false, &.{}, kv_quant.KVQuantConfig.dense, 0));
+}
+
+test "HotPrefixCache: a lookup matches only its own adapter namespace" {
+    var cache = HotPrefixCache.init(testing.allocator, 4);
+    defer cache.deinit();
+
+    const ids = [_]u32{ 1, 2, 3, 4, 5 };
+    const base_ids = try testing.allocator.dupe(u32, &ids);
+    const adapter_ids = try testing.allocator.dupe(u32, &ids);
+    try cache.entries.append(testing.allocator, .{
+        .tokens = base_ids,
+        .has_tools = false,
+        .adapter_id = 0,
+        .snapshot = .{ .entries = try testing.allocator.alloc(transformer_mod.KVCacheEntry, 0), .step = 0, .allocator = testing.allocator, .config = kv_quant.KVQuantConfig.dense },
+        .last_used = 1,
+        .quant_config = kv_quant.KVQuantConfig.dense,
+        .kv_bytes = 0,
+        .ssm_checkpoints = null,
+        .ssm_bytes = 0,
+    });
+    try cache.entries.append(testing.allocator, .{
+        .tokens = adapter_ids,
+        .has_tools = false,
+        .adapter_id = 7,
+        .snapshot = .{ .entries = try testing.allocator.alloc(transformer_mod.KVCacheEntry, 0), .step = 0, .allocator = testing.allocator, .config = kv_quant.KVQuantConfig.dense },
+        .last_used = 2,
+        .quant_config = kv_quant.KVQuantConfig.dense,
+        .kv_bytes = 0,
+        .ssm_checkpoints = null,
+        .ssm_bytes = 0,
+    });
+
+    const lookup = [_]u32{ 1, 2, 3, 4, 5, 6 };
+    const base_hit = cache.findBestMatch(&lookup, false, &.{}, kv_quant.KVQuantConfig.dense, 0).?;
+    try testing.expectEqual(@as(usize, 0), base_hit.idx);
+    const adapter_hit = cache.findBestMatch(&lookup, false, &.{}, kv_quant.KVQuantConfig.dense, 7).?;
+    try testing.expectEqual(@as(usize, 1), adapter_hit.idx);
+    try testing.expectEqual(@as(?@TypeOf(base_hit), null), cache.findBestMatch(&lookup, false, &.{}, kv_quant.KVQuantConfig.dense, 9));
 }
 
 // ── Phase 3: two-tier hybrid restore (Qwen 3.5/3.6 GatedDeltaNet) ──
@@ -6531,13 +6623,12 @@ test "HotPrefixCache: hybrid lookup reuses only the prefix before changed media"
         &cached_tokens,
         false,
         &.{.{ .start = media_start, .key = 0x1111 }},
-        0,
+        0, 0,
         checkpoints,
         null,
         null,
         cached_tokens.len,
-        null,
-    );
+        null);
 
     var target_cache = try KVCache.init(testing.allocator, 3);
     defer target_cache.deinit();
@@ -6551,12 +6642,11 @@ test "HotPrefixCache: hybrid lookup reuses only the prefix before changed media"
         s,
         &lookup_tokens,
         false,
-        &.{.{ .start = media_start, .key = 0x2222 }},
+        &.{.{ .start = media_start, .key = 0x2222 }}, 0,
         null,
         null,
         null,
-        false,
-    );
+        false);
 
     try testing.expectEqual(media_start, result.matched);
     try testing.expectEqual(media_start, target_cache.step);
@@ -6590,14 +6680,14 @@ test "HotPrefixCache: peekMatchedTokens reads the match without touching the cac
     }
     const dense = kv_quant.KVQuantConfig.dense;
 
-    try testing.expectEqual(@as(usize, 5), cache.peekMatchedTokens(&[_]u32{ 1, 2, 3, 4, 5, 6 }, false, dense, false));
-    try testing.expectEqual(@as(usize, 6), cache.peekMatchedTokens(&[_]u32{ 1, 2, 3, 9, 9, 9, 7 }, false, dense, false));
-    try testing.expectEqual(@as(usize, 0), cache.peekMatchedTokens(&[_]u32{ 9, 9 }, false, dense, false));
+    try testing.expectEqual(@as(usize, 5), cache.peekMatchedTokens(&[_]u32{ 1, 2, 3, 4, 5, 6 }, false, dense, 0, false));
+    try testing.expectEqual(@as(usize, 6), cache.peekMatchedTokens(&[_]u32{ 1, 2, 3, 9, 9, 9, 7 }, false, dense, 0, false));
+    try testing.expectEqual(@as(usize, 0), cache.peekMatchedTokens(&[_]u32{ 9, 9 }, false, dense, 0, false));
     // A different tool context never restores.
-    try testing.expectEqual(@as(usize, 0), cache.peekMatchedTokens(&[_]u32{ 1, 2, 3, 4, 5, 6 }, true, dense, false));
+    try testing.expectEqual(@as(usize, 0), cache.peekMatchedTokens(&[_]u32{ 1, 2, 3, 4, 5, 6 }, true, dense, 0, false));
     // A checked-out entry belongs to another slot: it is invisible, and the peek leaves it checked out.
     cache.entries.items[0].checked_out_by = 7;
-    try testing.expectEqual(@as(usize, 3), cache.peekMatchedTokens(&[_]u32{ 1, 2, 3, 4, 5, 6 }, false, dense, false));
+    try testing.expectEqual(@as(usize, 3), cache.peekMatchedTokens(&[_]u32{ 1, 2, 3, 4, 5, 6 }, false, dense, 0, false));
     try testing.expectEqual(@as(?usize, 7), cache.entries.items[0].checked_out_by);
     try testing.expect(cache.last_restored_used == null);
 }
@@ -6631,7 +6721,7 @@ test "HotPrefixCache: peekMatchedTokens agrees with the hybrid lookup on the res
     _ = try hc.commitWithState(&newer_cache, &newer_tokens, false, &.{}, newer_cps, null, null);
 
     // The raw match is 7 but only the older entry's checkpoint at 4 can restore: the peek says 4.
-    try testing.expectEqual(@as(usize, 4), hc.peekMatchedTokens(&lookup_tokens, false, older_cache.config, true));
+    try testing.expectEqual(@as(usize, 4), hc.peekMatchedTokens(&lookup_tokens, false, older_cache.config, 0, true));
 }
 
 test "HotPrefixCache: hybrid lookup falls back to the best restorable RAM entry" {
@@ -6715,7 +6805,7 @@ test "HotPrefixCache: a text turn after image turns restores the pre-media prefi
     text_cps[0] = try transformer_mod.captureSsmCheckpoint(testing.allocator, &text_ssm, 4, s);
     text_cps[1] = try transformer_mod.captureSsmCheckpoint(testing.allocator, &text_ssm, 8, s);
     text_cps[2] = try transformer_mod.captureSsmCheckpoint(testing.allocator, &text_ssm, 10, s);
-    _ = try hc.commitWithMediaState(&text_cache, &text_tokens, false, &.{}, 0, text_cps, null, null, text_tokens.len, null);
+    _ = try hc.commitWithMediaState(&text_cache, &text_tokens, false, &.{}, 0, 0, text_cps, null, null, text_tokens.len, null);
 
     // The image turn restores the pre-media text prefix (cross-key, capped
     // at the boundary) and prefills the rest.
@@ -6731,12 +6821,11 @@ test "HotPrefixCache: a text turn after image turns restores the pre-media prefi
         s,
         &image_tokens,
         false,
-        &image_media,
+        &image_media, 0,
         null,
         null,
         null,
-        false,
-    );
+        false);
     try testing.expectEqual(@as(usize, 10), restored.matched);
 
     // ... and commits under the pixel key. Its OWN prefill only reached
@@ -6748,7 +6837,7 @@ test "HotPrefixCache: a text turn after image turns restores the pre-media prefi
     const image_cps = try testing.allocator.alloc(SSMCheckpoint, 2);
     image_cps[0] = try transformer_mod.captureSsmCheckpoint(testing.allocator, &image_state, 16, s);
     image_cps[1] = try transformer_mod.captureSsmCheckpoint(testing.allocator, &image_state, 18, s);
-    _ = try hc.commitWithMediaState(&image_cache, &image_tokens, false, &image_media, 0, image_cps, null, null, image_tokens.len, null);
+    _ = try hc.commitWithMediaState(&image_cache, &image_tokens, false, &image_media, 0, 0, image_cps, null, null, image_tokens.len, null);
     try testing.expectEqual(@as(usize, 1), hc.entryCount());
 
     // The next text-only turn must still restore the pre-media prefix: the
@@ -6765,12 +6854,11 @@ test "HotPrefixCache: a text turn after image turns restores the pre-media prefi
         s,
         &later_tokens,
         false,
-        &.{},
+        &.{}, 0,
         null,
         null,
         null,
-        false,
-    );
+        false);
     try testing.expectEqual(@as(usize, 10), result.matched);
     try testing.expectEqual(@as(usize, 10), later_cache.step);
     try testing.expectEqual(@as(usize, 10), later_off);
@@ -6798,7 +6886,7 @@ test "HotPrefixCache: thinning keeps the highest checkpoint below the media boun
     try testFillCache(&c1, s, 3, 16);
     const first = try testing.allocator.alloc(SSMCheckpoint, 3);
     for (first, 0..) |*c, i| c.* = try transformer_mod.captureSsmCheckpoint(testing.allocator, &ssm, 2 + i * 2, s);
-    _ = try hc.commitWithMediaState(&c1, tokens[0..16], false, &.{.{ .start = media_start, .key = 0xF00D }}, 0, first, null, null, 16, null);
+    _ = try hc.commitWithMediaState(&c1, tokens[0..16], false, &.{.{ .start = media_start, .key = 0xF00D }}, 0, 0, first, null, null, 16, null);
 
     // The next turn extends the same conversation, so the commit replaces the
     // entry and merges: seven checkpoints thinned down to the cap of three.
@@ -6807,7 +6895,7 @@ test "HotPrefixCache: thinning keeps the highest checkpoint below the media boun
     try testFillCache(&c2, s, 3, 24);
     const second = try testing.allocator.alloc(SSMCheckpoint, 4);
     for (second, 0..) |*c, i| c.* = try transformer_mod.captureSsmCheckpoint(testing.allocator, &ssm, 12 + i * 2, s);
-    _ = try hc.commitWithMediaState(&c2, &tokens, false, &.{.{ .start = media_start, .key = 0xF00D }}, 0, second, null, null, tokens.len, null);
+    _ = try hc.commitWithMediaState(&c2, &tokens, false, &.{.{ .start = media_start, .key = 0xF00D }}, 0, 0, second, null, null, tokens.len, null);
 
     try testing.expectEqual(@as(usize, 1), hc.entryCount());
     const kept = hc.entries.items[0].ssm_checkpoints.?;
@@ -7550,7 +7638,7 @@ test "HotPrefixCache: a prompt that leaves a long answer early restores the ring
     const floor = snap.ringFloor();
     snap.deinit();
     try testing.expect(floor > 250);
-    _ = try hc.commitWithMediaState(&cache, &toks, false, &.{}, 0, cps, null, null, 200, tail);
+    _ = try hc.commitWithMediaState(&cache, &toks, false, &.{}, 0, 0, cps, null, null, 200, tail);
 
     // The next prompt leaves the answer at 250, under the entry's ring floor: it resumes at the prompt's checkpoint.
     var next = toks;
@@ -7583,7 +7671,7 @@ test "HotPrefixCache: a plain-attention ring restores at the prompt's end after 
     try pcFillRing(&cache, s, 0, 4);
     const tail = try cache.ringTail(null, s);
     try pcFillRing(&cache, s, 200, 16);
-    _ = try hc.commitWithMediaState(&cache, &toks, false, &.{}, 0, null, null, null, 200, tail);
+    _ = try hc.commitWithMediaState(&cache, &toks, false, &.{}, 0, 0, null, null, null, 200, tail);
 
     // The next prompt drops the answer (a template that drops the thought): it shares the prompt and resumes there.
     var next: [260]u32 = undefined;
@@ -8427,7 +8515,7 @@ test "HotPrefixCache: a failed commit still frees the checkpoints it was handed 
     const cps = try testing.allocator.alloc(SSMCheckpoint, 1);
     cps[0] = .{ .pos = 4, .layers = try testing.allocator.alloc(transformer_mod.SSMCacheEntrySnapshot, 0) };
     var toks = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8 };
-    try testing.expectError(error.OutOfMemory, hc.commitWithMediaState(&src, &toks, false, &.{}, 0, cps, null, null, toks.len, null));
+    try testing.expectError(error.OutOfMemory, hc.commitWithMediaState(&src, &toks, false, &.{}, 0, 0, cps, null, null, toks.len, null));
     // No frees here: the cache owns the checkpoints on every outcome.
 }
 
@@ -9317,7 +9405,7 @@ test "HotPrefixCache: inherit of a greedy continuation stops at the prompt" {
     var heir_cache = try KVCache.init(testing.allocator, 3);
     defer heir_cache.deinit();
     try testFillCache(&heir_cache, s, 3, heir_toks.len);
-    _ = try hc.commitWithMediaState(&heir_cache, &heir_toks, false, &.{}, 0, null, null, null, prompt_len, null);
+    _ = try hc.commitWithMediaState(&heir_cache, &heir_toks, false, &.{}, 0, 0, null, null, null, prompt_len, null);
 
     var found = false;
     for (hc.entries.items) |*e| {
@@ -9643,14 +9731,14 @@ test "HotPrefixCache: skip set on the cache without a lookup does not poison the
     var target = pcEmptySsm();
     defer pcFreeQsaHybrid(&target);
     var moe_off: usize = 0;
-    const skipped = try hc.lookupAndRestoreWithMedia(&target_cache, &moe_off, &target, s, &tokens, false, &.{}, null, null, null, true);
+    const skipped = try hc.lookupAndRestoreWithMedia(&target_cache, &moe_off, &target, s, &tokens, false, &.{}, 0, null, null, null, true);
     try testing.expectEqual(@as(usize, 0), skipped.matched);
     var cache2 = try KVCache.init(testing.allocator, 3);
     defer cache2.deinit();
     var target2 = pcEmptySsm();
     defer pcFreeQsaHybrid(&target2);
     var moe2: usize = 0;
-    const leaked = try hc.lookupAndRestoreWithMedia(&cache2, &moe2, &target2, s, &tokens, false, &.{}, null, null, null, false);
+    const leaked = try hc.lookupAndRestoreWithMedia(&cache2, &moe2, &target2, s, &tokens, false, &.{}, 0, null, null, null, false);
     try testing.expect(leaked.matched > 0);
 }
 
@@ -9675,7 +9763,7 @@ test "HotPrefixCache: skip_prefix_cache lookup is cold even when a covering entr
     var target = pcEmptySsm();
     defer pcFreeQsaHybrid(&target);
     var moe_off: usize = 0;
-    const skipped = try hc.lookupAndRestoreWithMedia(&target_cache, &moe_off, &target, s, &tokens, false, &.{}, null, null, null, true);
+    const skipped = try hc.lookupAndRestoreWithMedia(&target_cache, &moe_off, &target, s, &tokens, false, &.{}, 0, null, null, null, true);
     try testing.expectEqual(@as(usize, 0), skipped.matched);
 
     var target2 = pcEmptySsm();
@@ -9708,7 +9796,7 @@ test "HotPrefixCache: a skipped lookup of a covering prompt matches a cold cache
     var skipped_ssm = pcEmptySsm();
     defer pcFreeQsaHybrid(&skipped_ssm);
     var skip_off: usize = 7;
-    const skipped = try hc.lookupAndRestoreWithMedia(&skipped_cache, &skip_off, &skipped_ssm, s, &tokens, false, &.{}, null, null, null, true);
+    const skipped = try hc.lookupAndRestoreWithMedia(&skipped_cache, &skip_off, &skipped_ssm, s, &tokens, false, &.{}, 0, null, null, null, true);
 
     var cold = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
     defer cold.deinit();
@@ -10296,7 +10384,7 @@ test "a 0-token outcome is not a restore: no LRU bump, no protection, and the en
     var ssm = pcEmptySsm();
     defer pcFreeHybrid(&ssm);
     var moe_off: usize = 0;
-    const hit = try hc.lookupAndRestoreWithMedia(&slot_cache, &moe_off, &ssm, s, &tokens, false, &.{}, null, null, 0xF5, false);
+    const hit = try hc.lookupAndRestoreWithMedia(&slot_cache, &moe_off, &ssm, s, &tokens, false, &.{}, 0, null, null, 0xF5, false);
 
     // The outcome: nothing delivered.
     try t.expectEqual(@as(usize, 0), hit.matched);
@@ -12800,7 +12888,7 @@ test "an image turn persists its full media-keyed prefix to the SSD tier" {
                 cps = try testing.allocator.alloc(SSMCheckpoint, positions.len);
                 for (positions, cps.?) |p, *cp| cp.* = try transformer_mod.captureSsmCheckpoint(testing.allocator, &src, p, s);
             }
-            _ = try hc.commitWithMediaState(&cache, &tokens, false, &media, 0, cps, null, null, tokens.len, null);
+            _ = try hc.commitWithMediaState(&cache, &tokens, false, &media, 0, 0, cps, null, null, tokens.len, null);
             hc.flushPendingDisk(s);
         }
         // A cold RAM tier (idle unload, restart) holds nothing of its own: the record
@@ -12826,7 +12914,7 @@ test "an image turn persists its full media-keyed prefix to the SSD tier" {
             var ssm = pcEmptySsm();
             defer pcFreeHybrid(&ssm);
             var moe: usize = 0;
-            const res = try hc2.lookupAndRestoreWithMedia(&dst, &moe, if (arm.cps != null) &ssm else null, s, &tokens, false, lk.media, null, null, null, false);
+            const res = try hc2.lookupAndRestoreWithMedia(&dst, &moe, if (arm.cps != null) &ssm else null, s, &tokens, false, lk.media, 0, null, null, null, false);
             try testing.expectEqual(@as(usize, lk.want), res.matched);
             if (arm.cps != null and lk.want > 0) try testing.expectEqual(@as(f32, 100.0), pcSsmVal(ssm[0].conv_state, 0, s));
         }
@@ -12872,7 +12960,7 @@ test "HotPrefixCache v9: a media turn persists media-keyed deep state; same span
         const cps = try testing.allocator.alloc(SSMCheckpoint, 2);
         cps[0] = try transformer_mod.captureSsmCheckpoint(testing.allocator, &src300, 300, s);
         cps[1] = try transformer_mod.captureSsmCheckpoint(testing.allocator, &src512, 512, s);
-        _ = try hc.commitWithMediaState(&cache, &tokens, false, &spans, 0, cps, null, null, 600, null);
+        _ = try hc.commitWithMediaState(&cache, &tokens, false, &spans, 0, 0, cps, null, null, 600, null);
         try testing.expect(hc.disk_dirty);
         hc.flushPendingDisk(s);
         try testing.expect(!hc.disk_dirty);
@@ -12898,7 +12986,7 @@ test "HotPrefixCache v9: a media turn persists media-keyed deep state; same span
         var ssm_d = pcEmptySsm();
         defer pcFreeHybrid(&ssm_d);
         var moe_d: usize = 0;
-        const res_d = try hc2.lookupAndRestoreWithMedia(&cache_d, &moe_d, &ssm_d, s, &tokens, false, &spans, null, null, null, false);
+        const res_d = try hc2.lookupAndRestoreWithMedia(&cache_d, &moe_d, &ssm_d, s, &tokens, false, &spans, 0, null, null, null, false);
         try testing.expectEqual(@as(usize, 512), res_d.matched);
         try testing.expectEqual(@as(usize, 512), cache_d.step);
         try testing.expectEqual(@as(usize, 512), moe_d);
@@ -12912,7 +13000,7 @@ test "HotPrefixCache v9: a media turn persists media-keyed deep state; same span
         var ssm_x = pcEmptySsm();
         defer pcFreeHybrid(&ssm_x);
         var moe_x: usize = 0;
-        const res_x = try hc2.lookupAndRestoreWithMedia(&cache_x, &moe_x, &ssm_x, s, &tokens, false, &.{.{ .start = 400, .key = 0xA1 }}, null, null, null, false);
+        const res_x = try hc2.lookupAndRestoreWithMedia(&cache_x, &moe_x, &ssm_x, s, &tokens, false, &.{.{ .start = 400, .key = 0xA1 }}, 0, null, null, null, false);
         try testing.expectEqual(@as(usize, 300), res_x.matched);
         try testing.expectEqual(@as(f32, 100.0), pcSsmVal(ssm_x[0].conv_state, 0, s));
         try testing.expectEqual(@as(f32, 500.0), pcSsmVal(ssm_x[0].ssm_state, 0, s));
@@ -12924,7 +13012,7 @@ test "HotPrefixCache v9: a media turn persists media-keyed deep state; same span
         var ssm_t = pcEmptySsm();
         defer pcFreeHybrid(&ssm_t);
         var moe_t: usize = 0;
-        const res_t = try hc2.lookupAndRestoreWithMedia(&cache_t, &moe_t, &ssm_t, s, &tokens, false, &.{}, null, null, null, false);
+        const res_t = try hc2.lookupAndRestoreWithMedia(&cache_t, &moe_t, &ssm_t, s, &tokens, false, &.{}, 0, null, null, null, false);
         try testing.expectEqual(@as(usize, 300), res_t.matched);
         try testing.expectEqual(@as(f32, 100.0), pcSsmVal(ssm_t[0].conv_state, 0, s));
     }
@@ -13136,7 +13224,7 @@ test "HotPrefixCache module: longest exact checkpoint wins and KV lookup cannot 
     const hit = cache.findModuleMatch(binding, &.{ 1, 2, 3, 4, 5 }, false, &.{}, null, kv_quant.KVQuantConfig.dense).?;
     try testing.expectEqual(@as(usize, 4), hit.n);
     try testing.expectEqual(@as(usize, 4), fake.key_ids_len);
-    try testing.expect(cache.findBestMatch(&.{ 1, 2, 3, 4, 5 }, false, &.{}, kv_quant.KVQuantConfig.dense) == null);
+    try testing.expect(cache.findBestMatch(&.{ 1, 2, 3, 4, 5 }, false, &.{}, kv_quant.KVQuantConfig.dense, 0) == null);
     try testing.expectEqual(@as(u64, 80), cache.current_kv_bytes);
     try testing.expectEqual(@as(usize, 4), cache.restoreModule(binding, hit.entry_id, 17));
     try testing.expectEqual(@as(?*ModuleFake.Snap, &long), fake.restored);
@@ -14196,7 +14284,7 @@ fn testArcBurstTurns(cold_floor: bool) !ArcBurstTurns {
         try testing.expect(cache.residentBytes() <= cache.max_kv_bytes);
     }
     var found: [5]bool = undefined;
-    for (&found, &round) |*f, *ids| f.* = cache.peekMatchedTokens(ids[0 .. ids.len - 2], false, dense, false) > ids.len / 2;
+    for (&found, &round) |*f, *ids| f.* = cache.peekMatchedTokens(ids[0 .. ids.len - 2], false, dense, 0, false) > ids.len / 2;
     return .{ .start = cache.arcStartTarget(), .target = target, .found = found };
 }
 
@@ -14292,7 +14380,7 @@ fn testArcBurstServed() !ArcBurstTurns {
         try testing.expect(cache.residentBytes() <= cache.max_kv_bytes);
     }
     var found: [5]bool = undefined;
-    for (&found, &round) |*f, *ids| f.* = cache.peekMatchedTokens(ids[0 .. ids.len - 2], false, kv_quant.KVQuantConfig.dense, false) > ids.len / 2;
+    for (&found, &round) |*f, *ids| f.* = cache.peekMatchedTokens(ids[0 .. ids.len - 2], false, kv_quant.KVQuantConfig.dense, 0, false) > ids.len / 2;
     return .{ .start = cache.arcStartTarget(), .target = target, .found = found };
 }
 
@@ -14659,15 +14747,15 @@ test "prefix_cache ARC lets an LRU eviction uncover a native record owed to SSD"
     defer hc.deinit();
 
     _ = try hc.commit(&source, &ids[1], false);
-    _ = try hc.commitWithMediaState(&source, &covering, false, &.{}, 1, null, null, null, covering.len, null);
+    _ = try hc.commitWithMediaState(&source, &covering, false, &.{}, 1, 0, null, null, null, covering.len, null);
     try testArcTouch(&hc, s, &covering);
     hc.flushPendingDisk(s);
-    _ = try hc.commitWithMediaState(&source, &ids[0], false, &.{}, 1, null, null, null, ids[0].len, null);
+    _ = try hc.commitWithMediaState(&source, &ids[0], false, &.{}, 1, 0, null, null, null, ids[0].len, null);
     hc.flushPendingDisk(s);
     hc.native_quiet_ms = 60_000;
     try testing.expect(!testWholeOnDisk(&hc.disk.?, &source, &ids[1]));
 
-    _ = try hc.commitWithMediaState(&source, &ids[2], false, &.{}, 1, null, null, null, ids[2].len, null);
+    _ = try hc.commitWithMediaState(&source, &ids[2], false, &.{}, 1, 0, null, null, null, ids[2].len, null);
     var now: i64 = 0;
     const tally = shutdownPersist(&.{.{ .hc = &hc, .s = s }}, TestStepClock{ .now = &now, .step = 0 }, 1_000_000);
     try testing.expectEqual(@as(u32, 2), tally.written);

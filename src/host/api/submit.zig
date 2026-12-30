@@ -102,8 +102,12 @@ pub fn nonStreamingViaScheduler(
         .session = if (conn) |c| (if (@import("../http/auth.zig").sessionTagAllowed(c)) c.session_key else 0) else 0,
         .client = if (conn) |c| c.client else .other,
         .priority = if (conn) |c| c.priority else false,
+        // The request's header opts in (LOSSY); Slot.init reads the model's own setting beside it.
+        .kv_reuse_stale_request = if (conn) |c| c.cache_reuse_stale else null,
+        .cache_shared = if (conn) |c| c.cache_namespace else null,
         .ablation = if (conn) |c| c.ablation else null,
         .adapter_id = if (conn) |c| c.adapter_id else 0,
+        .adapter_base_epoch = if (conn) |c| c.adapter_base_epoch else null,
         .glp = if (conn) |c| c.glp else false,
         .mrope_pos = mrope.pos,
         .mrope_total = mrope.total,

@@ -8,6 +8,7 @@ const abi = @import("../../../abi/plugin.zig");
 const quant_abi = @import("../../../abi/quant.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../../sdk/util/log.zig");
+const capture_util = @import("../../../sdk/util/capture.zig");
 const model = @import("../../../sdk/config/model.zig");
 const served = @import("served.zig");
 const cache_ops = @import("../kv/cache_ops.zig");
@@ -1641,7 +1642,7 @@ fn buildRow(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array, ab
     const mode: abi.Mode = if (capture) .verify else if (rows == 1) .decode else if (ctx.spec_verify) .verify else .prefill;
     // The ANE prefill programs (`--ane-prefill`) serve prompt chunks only.
     row.offload = if (mode == .prefill and xfm.ane_prefill != null) xfm.aneOffload() else null;
-    const want_hidden = !head or ctx.capture_hidden != null or ctx.capture_hidden_all != null;
+    const want_hidden = !head or ctx.capture_hidden != null or ctx.capture_hidden_all != null or ctx.capture_final_all != null;
     // A pipeline's cache-only chunk never reads its result, so it never waits for the ring's return (`forwardDistPipeline`).
     const pipelined = if (b.dist_peer) |p| p.mode == .pipeline else false;
     const drop_logits = head and ctx.no_logits and (module or pipelined) and !capture and !ctx.spec_verify and !want_hidden;
@@ -1712,19 +1713,36 @@ fn settleRow(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, row: *RowBuild, out
         _ = mlx.mlx_array_set(dst, .{ .ctx = x.ctx });
         _ = mlx.mlx_array_free(.{ .ctx = x.ctx });
     };
-    if (ctx.capture_hidden) |target| {
-        const hs = mlx.getShape(hidden);
-        var last = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_slice(&last, hidden, &[_]c_int{ 0, hs[1] - 1, 0 }, 3, &[_]c_int{ hs[0], hs[1], hs[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, xfm.s));
-        _ = mlx.mlx_array_set(target, last);
-        _ = mlx.mlx_array_free(last);
+    // A head-less row keeps the post-mixer final as its result and writes the pre-mixer stream into the engine's
+    // captures itself; filling them again from `out.hidden` here would overwrite the stream with the mixed.
+    if (row.head) {
+        if (ctx.capture_hidden) |target| {
+            const hs = mlx.getShape(hidden);
+            var last = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_slice(&last, hidden, &[_]c_int{ 0, hs[1] - 1, 0 }, 3, &[_]c_int{ hs[0], hs[1], hs[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, xfm.s));
+            _ = mlx.mlx_array_set(target, last);
+            _ = mlx.mlx_array_free(last);
+        }
+        if (ctx.capture_hidden_all) |target| try capture_util.appendOrSet(target, hidden, ctx.capture_hidden_accumulate, xfm.s);
     }
-    if (ctx.capture_hidden_all) |target| _ = mlx.mlx_array_set(target, hidden);
     if (!row.head) {
         // An `.ok` that wrote no hidden rows is a plugin that serves none: fail here, not as an empty array downstream.
         if (hidden.ctx == null) {
             log.err("[plugin] {s}: forward returned no hidden rows\n", .{b.table.name.slice()});
             return error.PluginForwardUnsupported;
+        }
+        // A plugin that writes its own captures leaves them alone; other families return the final hidden here.
+        const self_capture = if (xfm.config.plugin) |pb| pb.parsed.caps.capture_self else false;
+        if (!self_capture) {
+            if (ctx.capture_hidden) |target| {
+                const hs = mlx.getShape(hidden);
+                var last = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_slice(&last, hidden, &[_]c_int{ 0, hs[1] - 1, 0 }, 3, &[_]c_int{ hs[0], hs[1], hs[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, xfm.s));
+                _ = mlx.mlx_array_set(target, last);
+                _ = mlx.mlx_array_free(last);
+            }
+            if (ctx.capture_hidden_all) |target| try capture_util.appendOrSet(target, hidden, ctx.capture_hidden_accumulate, xfm.s);
+            if (ctx.capture_final_all) |target| try capture_util.appendOrSet(target, hidden, ctx.capture_hidden_accumulate, xfm.s);
         }
         var h = mlx.mlx_array_new();
         _ = mlx.mlx_array_set(&h, hidden);
@@ -1776,7 +1794,13 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
             freeOut(&out, row.captured[0..row.n_captured]);
             log.err("[plugin] {s}: forward failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
             // A prompt past what the model serves is the request's to fix: the host answers it as the overflow 400.
-            return if (v.code == .too_large) error.PromptPastServedContext else error.PluginForwardFailed;
+            if (v.code == .too_large) return error.PromptPastServedContext;
+            // An adapter failure the plugin named crosses as itself, so the host answers its 400/503. Only the
+            // adapter names cross: any other plugin string stays PluginForwardFailed.
+            const name = v.why.slice();
+            const transient = std.mem.eql(u8, name, "InsufficientMemory") or std.mem.eql(u8, name, "OutOfMemory");
+            if (@import("../../../sdk/util/err_name.zig").isAdapterError(name) or transient) return @import("../../../sdk/util/err_name.zig").toError(name);
+            return error.PluginForwardFailed;
         }
     }
     return settleRow(xfm, b, ctx, &row, &out);
@@ -1868,6 +1892,13 @@ pub fn ready(xfm: *const Transformer) void {
 pub fn shedBytes(xfm: *const Transformer) u64 {
     const b = xfm.plugin orelse return 0;
     const f = b.table.shedOf() orelse return 0;
+    return f(b.model);
+}
+
+/// Dynamic resident bytes beyond the load's measure (`ModelTable.live_bytes`), e.g. loaded adapter sets.
+pub fn liveBytes(xfm: *const Transformer) u64 {
+    const b = xfm.plugin orelse return 0;
+    const f = b.table.liveBytesOf() orelse return 0;
     return f(b.model);
 }
 
@@ -2468,12 +2499,10 @@ pub fn auxFree(xfm: *const Transformer, snap: abi.Handle) void {
 /// `forwardBatchedDecode` / `forwardMoeBatchedDecode` for a served model: one row per slot at its own position, each
 /// slot's logits `[1, 1, vocab]` and, when `hidden_rows` is asked, its final-normed hidden `[1, 1, hidden]` (caller
 /// owns the slices and every array). The tick advances the slots' positions.
-/// A batched group serves ONE adapter: `batchVerdict` serializes any slot carrying one, so every row
-/// agrees and the first stands for the group. The assert is what makes that a contract, not a hope.
-fn batchAdapter(ctxs: []const *const ForwardCtx) u64 {
-    const a = ctxs[0].adapter_id;
-    for (ctxs) |c| std.debug.assert(c.adapter_id == a);
-    return a;
+/// The tick serializes a mixed adapter group unless the plugin serves per-row deltas, so a batched group agrees;
+/// the first stands for the group. The refusal is what makes that a contract, in every build.
+fn batchAdapter(ctxs: []const *const ForwardCtx) !u64 {
+    return @import("../batched/layered.zig").oneAdapter(ctxs);
 }
 
 pub fn forwardBatched(xfm: *Transformer, b: *Bound, next_tokens: []const u32, ctxs: []const *ForwardCtx, rope_offsets: []const u32, hidden_rows: ?*?[]Array) ![]Array {
@@ -2483,6 +2512,7 @@ pub fn forwardBatched(xfm: *Transformer, b: *Bound, next_tokens: []const u32, ct
     var handles: [MAX_BATCH_ROWS]abi.Handle = undefined;
     var positions: [MAX_BATCH_ROWS]u32 = undefined;
     var slot_ids: [MAX_BATCH_ROWS]u32 = undefined;
+    var adapter_ids: [MAX_BATCH_ROWS]u64 = undefined;
     for (ctxs, 0..) |c, i| {
         if (unservedFeature(xfm, c)) |what| {
             log.err("[plugin] {s}: {s} is not served on the plugin path yet\n", .{ b.table.name.slice(), what });
@@ -2492,6 +2522,7 @@ pub fn forwardBatched(xfm: *Transformer, b: *Bound, next_tokens: []const u32, ct
         handles[i] = slots[i].handle();
         positions[i] = ropePosition(c, rope_offsets[i], false);
         slot_ids[i] = settle.slotId(b, c);
+        adapter_ids[i] = c.adapter_id;
     }
     const mg = try bindMerged(xfm, ctxs);
     defer if (mg) |m| m.deinit(xfm);
@@ -2499,6 +2530,15 @@ pub fn forwardBatched(xfm: *Transformer, b: *Bound, next_tokens: []const u32, ct
     defer ablated.deinit();
     if (mg) |m| for (slots[0..n]) |*sl| {
         sl.merged = m.merged;
+    };
+    // A uniform group keeps the single-adapter path: only a group whose ids differ needs per-row deltas.
+    var per_row_adapters = false;
+    if (xfm.config.plugin) |p| if (p.parsed.caps.adapter_rows and n > 1) {
+        // `adapter_ids` is a fixed-size array: bound the walk by the live slots, never by its length.
+        for (adapter_ids[1..n]) |id| if (id != adapter_ids[0]) {
+            per_row_adapters = true;
+            break;
+        };
     };
     const f: abi.Forward = .{
         .mode = .batched_rows,
@@ -2512,7 +2552,8 @@ pub fn forwardBatched(xfm: *Transformer, b: *Bound, next_tokens: []const u32, ct
         .caches = .of(handles[0..n]),
         .cache_ops = &cache_ops.ops,
         .ablation = try ablated.init(ctxs),
-        .adapter_id = batchAdapter(ctxs),
+        .adapter_id = if (per_row_adapters) 0 else try batchAdapter(ctxs),
+        .adapter_ids = if (per_row_adapters) .of(adapter_ids[0..n]) else .{},
     };
     var out: abi.ForwardOut = .{};
     intree.enterBatch(ctxs);
@@ -2521,6 +2562,11 @@ pub fn forwardBatched(xfm: *Transformer, b: *Bound, next_tokens: []const u32, ct
     if (!v.isOk()) {
         freeOut(&out, &.{});
         log.err("[plugin] {s}: batched forward failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
+        // A refusal the tick can fall back from (a mixed group the plugin cannot serve per row) keeps its own name.
+        if (v.code == .unsupported) {
+            if (std.mem.eql(u8, v.why.slice(), "AdapterMixed")) return error.AdapterMixed;
+            return error.PluginForwardUnsupported;
+        }
         return error.PluginForwardFailed;
     }
     // Module-owned state: no cache is appended to, so each slot's step moves here, as `forward`'s does.
@@ -2584,7 +2630,7 @@ pub fn forwardBatchedVerify(xfm: *Transformer, b: *Bound, token_arr: Array, ctxs
         .caches = .of(handles[0..n]),
         .cache_ops = &cache_ops.ops,
         .ablation = try ablated.init(ctxs),
-        .adapter_id = batchAdapter(ctxs),
+        .adapter_id = try batchAdapter(ctxs),
     };
     var out: abi.ForwardOut = .{};
     intree.enterBatch(ctxs);
@@ -3781,4 +3827,20 @@ test "plugin driver forward routes through DistHooks.serve when dist_peer is set
     defer _ = mlx.mlx_array_free(logits);
     try t.expectEqual(@as(u32, 1), rm.dist_stage1_calls);
     try t.expectEqual(@as(u32, 1), rm.direct_calls);
+}
+
+test "oneAdapter refuses a mixed group and accepts an empty one" {
+    const oneAdapter = @import("../batched/layered.zig").oneAdapter;
+    var a: ForwardCtx = undefined;
+    var b: ForwardCtx = undefined;
+    var c: ForwardCtx = undefined;
+    a.adapter_id = 1;
+    b.adapter_id = 2;
+    c.adapter_id = 1;
+    try std.testing.expectError(error.AdapterMixed, oneAdapter(&.{ &a, &b, &c }));
+    try std.testing.expectEqual(@as(u64, 0), try oneAdapter(&.{}));
+    b.adapter_id = 1;
+    try std.testing.expectEqual(@as(u64, 1), try oneAdapter(&.{ &a, &b, &c }));
+    // The driver's wrapper delegates to the same helper.
+    try std.testing.expectEqual(@as(u64, 1), try batchAdapter(&.{ &a, &b, &c }));
 }

@@ -10,8 +10,14 @@ const kernelSource = @import("../../../mlx/kernels.zig").source;
 const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../util/log.zig");
 
-/// A deferred hcWrite the norm launch applies itself: stream + out * inj.
-pub const Pending = struct { out: mlx.mlx_array, inj: mlx.mlx_array };
+/// Directional ablation of a pending write (`abi.Ablation`): each slot's rows lose its strength times their component
+/// along its direction BEFORE the kernel's inject gate, so the written value is `stream + inj*(ablated out)`; `dirs`
+/// [slots, hidden] and `strengths` [slots] are f32, and the rows are slot-major and exactly `slots * per`.
+/// Borrowed handles: a pending write never outlives its forward.
+pub const Ablate = struct { dirs: mlx.mlx_array, strengths: mlx.mlx_array, per: c_int };
+
+/// A deferred hcWrite the norm launch applies itself: stream + out * inj, `out` ablated first when `ablate` rides it.
+pub const Pending = struct { out: mlx.mlx_array, inj: mlx.mlx_array, ablate: ?Ablate = null };
 
 /// Flat results: mixed [hidden], inj [hc] (null-ctx without inject weights), stream [hc*hidden]
 /// (null-ctx without a pending write).
@@ -35,10 +41,13 @@ pub const U2_SOURCE = kernelSource("kernels/hc/hc_decode2_u2.metal");
 pub const U2V_SOURCE = kernelSource("kernels/hc/hc_decode2_u2v.metal");
 
 var engaged = false;
+var ablation_engaged = false;
 /// Reads served by the two launches (the tests assert the path engaged).
 pub var served: u64 = 0;
 /// Of those, reads whose up launch took the vectorized kernel.
 pub var served_vec: u64 = 0;
+/// Of those, reads whose pending write carried a directional ablation.
+pub var ablate_served: u64 = 0;
 
 pub var rows_override: ?c_int = null;
 /// Widest read the two launches serve (the verify widths and batched slots).
@@ -129,6 +138,57 @@ fn aligned16(a: mlx.mlx_array) bool {
     if (!avail) mlx.check(mlx.mlx_array_eval(a)) catch return false;
     const p = mlx.mlx_array_data_uint32(a) orelse return false;
     return @intFromPtr(p) % 16 == 0;
+}
+
+/// What a folded launch does to `out` (one slot per `dirs` row, any leading shape over `hidden`-wide rows): each
+/// row loses its slot's strength times its component along its slot's direction, in f32 with one rounding back to
+/// `out`'s dtype. The caller frees the result.
+pub fn ablateOut(s: mlx.mlx_stream, out: mlx.mlx_array, dirs: mlx.mlx_array, strengths: mlx.mlx_array, per: c_int) !mlx.mlx_array {
+    const shape = mlx.getShape(out);
+    const hidden = shape[shape.len - 1];
+    const slots: c_int = @intCast(mlx.mlx_array_size(strengths));
+    // The rows are slot-major and exactly slots*per: a mismatched count would group rows into the wrong slot.
+    if (slots < 1 or per < 1) return error.AblationShape;
+    const rows: usize = mlx.mlx_array_size(out) / @as(usize, @intCast(hidden));
+    if (rows != @as(usize, @intCast(slots)) * @as(usize, @intCast(per))) return error.AblationShape;
+    if (mlx.mlx_array_size(dirs) != @as(usize, @intCast(slots)) * @as(usize, @intCast(hidden))) return error.AblationWidth;
+    // The table is f32; another dtype would promote the product and round the cast back.
+    if (mlx.mlx_array_dtype(dirs) != .float32 or mlx.mlx_array_dtype(strengths) != .float32) return error.AblationDtype;
+
+    var o3 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(o3);
+    try mlx.check(mlx.mlx_reshape(&o3, out, &[_]c_int{ slots, per, hidden }, 3, s));
+    var d3 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(d3);
+    try mlx.check(mlx.mlx_reshape(&d3, dirs, &[_]c_int{ slots, 1, hidden }, 3, s));
+    var s3 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(s3);
+    try mlx.check(mlx.mlx_reshape(&s3, strengths, &[_]c_int{ slots, 1, 1 }, 3, s));
+    var o32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(o32);
+    try mlx.check(mlx.mlx_astype(&o32, o3, .float32, s));
+    var prod = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(prod);
+    try mlx.check(mlx.mlx_multiply(&prod, o32, d3, s));
+    var dot = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(dot);
+    try mlx.check(mlx.mlx_sum_axis(&dot, prod, -1, true, s));
+    var coef = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(coef);
+    try mlx.check(mlx.mlx_multiply(&coef, dot, s3, s));
+    var sub = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sub);
+    try mlx.check(mlx.mlx_multiply(&sub, coef, d3, s));
+    var moved = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(moved);
+    try mlx.check(mlx.mlx_subtract(&moved, o32, sub, s));
+    var cast = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(cast);
+    try mlx.check(mlx.mlx_astype(&cast, moved, mlx.mlx_array_dtype(out), s));
+    var res = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(res);
+    try mlx.check(mlx.mlx_reshape(&res, cast, shape.ptr, @intCast(shape.len), s));
+    return res;
 }
 
 /// The two-launch read of `rows` rows, or null outside its envelope (the caller keeps the
@@ -225,7 +285,19 @@ pub fn read(
         break :blk fresh;
     };
     var nd_out: [3]mlx.mlx_array = undefined;
-    const wo = if (pend) |p| p.out else nw;
+    // A pending write's ablation projects `out` before the launch (the op chain, one f32 rounding); the kernel's WR arm
+    // then applies the inject gate to the projected value.
+    var wo_ablated: ?mlx.mlx_array = null;
+    defer if (wo_ablated) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const wo = if (pend) |p| blk: {
+        if (p.ablate) |v| {
+            wo_ablated = try ablateOut(s, p.out, v.dirs, v.strengths, v.per);
+            break :blk wo_ablated.?;
+        }
+        break :blk p.out;
+    } else nw;
     const wi = if (pend) |p| p.inj else nw;
     // Dense weights carry no scales; the kernel never reads the operands bound in their place.
     const dsb: [4]mlx.mlx_array = if (dense) .{ nw, nw, nw, nw } else .{ ds, db, us, ub };
@@ -255,6 +327,13 @@ pub fn read(
         log.info("[qwen4] two-launch hyper-connection read engaged: hc={d} hidden={d} lowrank={d} {d}-bit g{d}\n", .{ hc, hidden, R, bits, group_size });
     }
     served += 1;
+    if (wo_ablated != null) {
+        ablate_served += 1;
+        if (!ablation_engaged) {
+            ablation_engaged = true;
+            log.info("directional ablation folded into the hyper-connection read\n", .{});
+        }
+    }
     return .{ .mixed = upmix[0], .inj = inj_out, .stream = stream };
 }
 
@@ -279,4 +358,50 @@ test "HC down row parallelism on dual-die NAX for short Qwen4 reads" {
     other = key;
     other.rows = 16;
     try std.testing.expect(!adjacentDownRows(gpu, other));
+}
+
+test "hc decode2: ablateOut equals the spelled-out projection chain" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const testing = std.testing;
+    const s = mlx.gpuStream();
+    const hidden: c_int = 8;
+    const slots: c_int = 2;
+    const per: c_int = 3;
+    var prng = std.Random.DefaultPrng.init(0xAB1A_F00D);
+    const r = prng.random();
+    const n = slots * per * hidden;
+    const xh = try testing.allocator.alloc(f32, n);
+    defer testing.allocator.free(xh);
+    for (xh) |*v| v.* = r.float(f32) - 0.5;
+    const x = mlx.mlx_array_new_data(xh.ptr, &[_]c_int{ slots * per, hidden }, 2, .float32);
+    defer _ = mlx.mlx_array_free(x);
+    const dh = try testing.allocator.alloc(f32, slots * hidden);
+    defer testing.allocator.free(dh);
+    for (dh) |*v| v.* = r.float(f32) - 0.5;
+    const dirs = mlx.mlx_array_new_data(dh.ptr, &[_]c_int{ slots, hidden }, 2, .float32);
+    defer _ = mlx.mlx_array_free(dirs);
+    var sh = [_]f32{ 0.5, 1.0 };
+    const strengths = mlx.mlx_array_new_data(&sh, &[_]c_int{slots}, 1, .float32);
+    defer _ = mlx.mlx_array_free(strengths);
+    const got = try ablateOut(s, x, dirs, strengths, 3);
+    defer _ = mlx.mlx_array_free(got);
+    try mlx.check(mlx.mlx_array_eval(got));
+    const gh = mlx.mlx_array_data_float32(got).?;
+    for (0..slots) |slot| {
+        for (0..per) |row| {
+            const at = (slot * per + row) * hidden;
+            var dot: f32 = 0;
+            for (0..hidden) |i| dot += xh[at + i] * dh[slot * hidden + i];
+            for (0..hidden) |i| {
+                const want = xh[at + i] - sh[slot] * dot * dh[slot * hidden + i];
+                try testing.expectApproxEqAbs(want, gh[at + i], 1e-5);
+            }
+        }
+    }
+    // A row count that is not slots*per is refused, and a non-f32 table is refused.
+    try testing.expectError(error.AblationShape, ablateOut(s, x, dirs, strengths, 2));
+    var dirs16 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(dirs16);
+    try mlx.check(mlx.mlx_astype(&dirs16, dirs, .float16, s));
+    try testing.expectError(error.AblationDtype, ablateOut(s, x, dirs16, strengths, 3));
 }

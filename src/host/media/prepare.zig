@@ -136,7 +136,7 @@ test "GLM-5.3-Flash images decode onto the processor's padded canvas" {
     try std.testing.expectEqual(.glm, glm.mode);
     try std.testing.expectEqual(@as(u32, 8000), glm.max_tokens);
     const a = std.testing.allocator;
-    const jpeg = try @import("../../plugins/clef/http_test.zig").readFile(std.testing.io, "tests/fixtures/house.jpeg");
+    const jpeg = try @import("../../sdk/testing/fixture.zig").readFile(std.testing.io, "tests/fixtures/house.jpeg");
     defer a.free(jpeg);
     const img = decodeImageToPixels(a, jpeg, glm) orelse return error.BadImage;
     defer a.free(img.pixels);

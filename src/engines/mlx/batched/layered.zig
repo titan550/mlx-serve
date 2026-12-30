@@ -16,6 +16,26 @@ pub var verify_fail_after_flush: ?usize = null;
 pub const MAX_BATCH_ROWS = @import("../../../sdk/bases/run.zig").MAX_BATCH_ROWS;
 pub var std_batched_logged: bool = false; // one-shot log guard
 
+/// Whether the model applies each row's own adapter delta, so one group may mix adapters.
+pub fn perRowAdapters(self: *const Transformer) bool {
+    const cfg = self.config.plugin orelse return false;
+    return cfg.parsed.caps.adapter_rows;
+}
+
+/// A batched forward applies ONE adapter to every row, so the caller's partition must agree.
+/// Returns the group's adapter and refuses a mixed group in every build. 0 is the base/no-adapter
+/// id, so an empty group returns it with no rows to apply it to.
+pub fn oneAdapter(ctxs: []const *const ForwardCtx) !u64 {
+    if (ctxs.len == 0) return 0;
+    const adapter = ctxs[0].adapter_id;
+    for (ctxs[1..]) |c| if (c.adapter_id != adapter) return error.AdapterMixed;
+    return adapter;
+}
+
+fn oneAdapterUnlessPerRow(self: *const Transformer, ctxs: []const *ForwardCtx) !void {
+    if (!perRowAdapters(self)) _ = try oneAdapter(ctxs);
+}
+
 /// One batched decode tick for a served model: one row per slot at its own position. Returns N logits `[1,1,V]`, caller
 /// owns each and the slice. `hidden_rows`: when given, receives every slot's post-norm hidden `[1,1,H]` (owned slice),
 /// for a slot that keeps an MTP head resumable across plain ticks.
@@ -27,6 +47,7 @@ pub fn forwardMoeBatchedDecode(
     hidden_rows: ?*?[]mlx.mlx_array,
 ) ![]mlx.mlx_array {
     std.debug.assert(next_tokens.len == ctxs.len);
+    try oneAdapterUnlessPerRow(self, ctxs);
     // The guards grep this marker (`tests/test_batched_equivalence.sh`): equal output cannot tell batched from serial.
     if (!gdn_batched_logged) {
         gdn_batched_logged = true;
@@ -44,6 +65,7 @@ pub fn forwardBatchedDecode(
     rope_offsets: []const u32,
 ) ![]mlx.mlx_array {
     std.debug.assert(next_tokens.len == ctxs.len and next_tokens.len == rope_offsets.len);
+    try oneAdapterUnlessPerRow(self, ctxs);
     // Output equality alone cannot tell a batched run from N serial ones: every guard greps for this marker.
     if (!std_batched_logged) {
         std_batched_logged = true;

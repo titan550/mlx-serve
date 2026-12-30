@@ -52,6 +52,8 @@ pub fn exactSolo(xfm: *const Transformer) bool {
 
 /// Whether `slot` ticks DSpark rounds on a groupable model.
 pub fn slotGroupable(slot: *const Slot) bool {
+    // A per-request adapter row runs its own active trunk; keep shared DSpark groups base-only.
+    if (@import("wiring.zig").perRequestAdapter(slot)) return false;
     const gen = if (slot.legacy_gen) |*g| g else return false;
     if (gen.spec_disabled_runtime or slotSpecMode(slot, gen) != .dspark) return false;
     return groupable(slot.model.transformer orelse return false);

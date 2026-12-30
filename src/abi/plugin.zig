@@ -176,7 +176,19 @@ pub const Caps = packed struct(u64) {
     /// verifies the whole block (a dense target's rows cost next to nothing on a wide verify lane) and takes a context
     /// copy only as a quoted span, so the policy only decides whether to draft.
     dflash_whole_block: bool = false,
-    _: u25 = 0,
+    /// The host serves `/v1/decisions` from this text model's trunk with a LoRA adapter and a joint head.
+    /// Without it a text model still refuses the decisions modality.
+    decision_trunk: bool = false,
+    /// The plugin reads `Forward.adapter_id` per request (`0` = base trunk; a launch or runtime adapter id
+    /// otherwise). Without it a launch adapter applies to every forward.
+    lora_per_request: bool = false,
+    /// The plugin writes its own hidden captures (`ForwardCtx.capture_hidden*`) on a head-less row; the driver
+    /// fills them only when this is unset.
+    capture_self: bool = false,
+    /// The forward applies each row's own adapter delta from `Forward.adapter_ids`, so a batched group may mix
+    /// adapters. Without it the engine refuses a mixed-adapter group.
+    adapter_rows: bool = false,
+    _: u21 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
@@ -657,6 +669,23 @@ test "abi plugin: memory_bound reads false past an older host's LoadCtx" {
     try std.testing.expect(!c.memoryBound());
 }
 
+test "abi plugin: live_bytes reads through liveBytesOf, null past an older table's end" {
+    const dummy = struct {
+        fn bytes(_: *anyopaque) callconv(.c) u64 {
+            return 7;
+        }
+    };
+    var t: ModelTable = undefined;
+    t.size = @sizeOf(ModelTable);
+    t.live_bytes = dummy.bytes;
+    try testing.expect(t.liveBytesOf() != null);
+    var dummy_ptr: u8 = 0;
+    try testing.expectEqual(@as(u64, 7), t.liveBytesOf().?(&dummy_ptr));
+    // A table built before the hook reads as absent.
+    t.size = @offsetOf(ModelTable, "live_bytes");
+    try testing.expectEqual(@as(?*const fn (*anyopaque) callconv(.c) u64, null), t.liveBytesOf());
+}
+
 test "abi plugin: forward_group reads through forwardGroupOf, null past an older table's end" {
     const Fn = *const fn (m: *anyopaque, fs: [*]const Forward, outs: [*]ForwardOut, n: u32) callconv(.c) Verdict;
     const dummy: Fn = struct {
@@ -889,6 +918,9 @@ pub const Forward = extern struct {
     /// The request named the model's `+glp` variant: steer with the GLP vector the load armed (`Caps.glp`); unset,
     /// the forward runs unsteered. Read it through `steered`: aligned past an older host's end, as `bidirectional` is.
     glp: bool align(8) = false,
+    /// A batched forward whose rows carry different adapters: one id per row (`slots` order), 0 = base. Empty = every
+    /// row reads `adapter_id`. Read it through `rowAdapterIds`: aligned past an older host's end.
+    adapter_ids: Span(u64) = .{},
 
     pub fn maskAddGlobalOnly(f: *const Forward) bool {
         return f.size >= @offsetOf(Forward, "mask_add_global_only") + @sizeOf(bool) and f.mask_add_global_only;
@@ -896,6 +928,11 @@ pub const Forward = extern struct {
 
     pub fn steered(f: *const Forward) bool {
         return f.size >= @offsetOf(Forward, "glp") + @sizeOf(bool) and f.glp;
+    }
+
+    pub fn rowAdapterIds(f: *const Forward) Span(u64) {
+        if (f.size < @offsetOf(Forward, "adapter_ids") + @sizeOf(Span(u64))) return .{};
+        return f.adapter_ids;
     }
 };
 
@@ -1487,6 +1524,12 @@ pub const WeightHooks = extern struct {
 
 // ── The table ──
 
+/// A request adapter's `lm_head` refs, borrowed for one scoring pass.
+pub const AdapterHeadRef = extern struct {
+    at: ?*anyopaque = null,
+    bt: ?*anyopaque = null,
+};
+
 /// A model plugin's table, exported as `exportName(name, version)`. `claims` and `parse` never reach MLX.
 pub const ModelTable = extern struct {
     size: u32 = @sizeOf(ModelTable),
@@ -1543,6 +1586,13 @@ pub const ModelTable = extern struct {
     /// Null = none. Read it through `shedOf`.
     shed_bytes: ?*const fn (m: *anyopaque) callconv(.c) u64 = null,
 
+    /// Dynamic resident bytes held beyond the load's measure (adapter sets, plugin caches): a cached count, pure to
+    /// read from the host under the registry mutex, never an MLX call. Null = 0. Read through `liveBytesOf`.
+    live_bytes: ?*const fn (m: *anyopaque) callconv(.c) u64 = null,
+    /// The request adapter's `lm_head` ref for decision scoring: fills `out` (null handles = no adapter head),
+    /// or refuses by name. Null on a table built before it.
+    adapter_head: ?*const fn (m: *anyopaque, adapter_id: u64, out: *AdapterHeadRef) callconv(.c) Verdict = null,
+
     /// `passes`, or null from a plugin whose table ends before it.
     pub fn passHooks(t: *const ModelTable) ?*const PassHooks {
         if (t.size < @offsetOf(ModelTable, "passes") + @sizeOf(?*const PassHooks)) return null;
@@ -1566,6 +1616,18 @@ pub const ModelTable = extern struct {
     pub fn shedOf(t: *const ModelTable) @FieldType(ModelTable, "shed_bytes") {
         if (t.size < @offsetOf(ModelTable, "shed_bytes") + @sizeOf(@FieldType(ModelTable, "shed_bytes"))) return null;
         return t.shed_bytes;
+    }
+
+    /// `live_bytes`, null on a table whose `size` ends before it.
+    pub fn liveBytesOf(t: *const ModelTable) ?*const fn (m: *anyopaque) callconv(.c) u64 {
+        if (t.size < @offsetOf(ModelTable, "live_bytes") + @sizeOf(@FieldType(ModelTable, "live_bytes"))) return null;
+        return t.live_bytes;
+    }
+
+    /// `adapter_head`, null on a table whose `size` ends before it.
+    pub fn adapterHeadOf(t: *const ModelTable) ?*const fn (m: *anyopaque, adapter_id: u64, out: *AdapterHeadRef) callconv(.c) Verdict {
+        if (t.size < @offsetOf(ModelTable, "adapter_head") + @sizeOf(@FieldType(ModelTable, "adapter_head"))) return null;
+        return t.adapter_head;
     }
 
     /// The smallest table the loader admits: one built before `ready`, which reads as absent.
@@ -1604,7 +1666,12 @@ test "abi plugin: an older plugin's caps word ends at lora, and reads folds_prom
 
 test "abi plugin: an older plugin's caps word ends at glp, and reads dflash_whole_block unset" {
     try testing.expectEqual(@bitOffsetOf(Caps, "glp") + 1, @bitOffsetOf(Caps, "dflash_whole_block"));
-    try testing.expectEqual(@bitOffsetOf(Caps, "dflash_whole_block") + 1, @bitOffsetOf(Caps, "_"));
+    // The fork's per-request adapter and decision-trunk bits follow dflash_whole_block; `_` is still the tail.
+    try testing.expectEqual(@bitOffsetOf(Caps, "dflash_whole_block") + 1, @bitOffsetOf(Caps, "decision_trunk"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "decision_trunk") + 1, @bitOffsetOf(Caps, "lora_per_request"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "lora_per_request") + 1, @bitOffsetOf(Caps, "capture_self"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "capture_self") + 1, @bitOffsetOf(Caps, "adapter_rows"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "adapter_rows") + 1, @bitOffsetOf(Caps, "_"));
     const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "dflash_whole_block")) - 1);
     try testing.expect(older.glp and !older.dflash_whole_block);
 }

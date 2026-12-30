@@ -10,6 +10,7 @@ const sdk = @import("../../sdk/root.zig");
 const sdk_host = @import("../../sdk/host.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const log = @import("../../sdk/util/log.zig");
+const capture = @import("../../sdk/util/capture.zig");
 const err_name = @import("../../sdk/util/err_name.zig");
 const model = @import("../../sdk/config/model.zig");
 const device = @import("../../mlx/device.zig");
@@ -34,8 +35,11 @@ const fixture = @import("fixture.zig");
 const toModelConfig = @import("model_config.zig").toModelConfig;
 const trunk_load = @import("trunk_load.zig");
 const lora = @import("../../sdk/weights/lora.zig");
+const lora_attach = @import("lora.zig");
 const distributed = @import("../../engines/mlx/cluster/distributed.zig");
 const lmHeadMxfp8On = @import("../../sdk/quant/mxfp8.zig").lmHeadMxfp8On;
+const Ablation = @import("ablate.zig").Ablation;
+const servesAcross = @import("ablate.zig").servesAcross;
 pub const config = @import("config.zig");
 
 pub const plugin = config.plugin;
@@ -55,7 +59,96 @@ pub const table = abi.ModelTable{
     .cache = &.{ .layout = &layout },
     .spec = &.{ .trunk_weight = &trunkWeight },
     .weights = &.{ .resident_bytes = &residentBytes },
+    .live_bytes = &liveBytes,
+    .adapter_head = &adapterHead,
 };
+
+fn liveBytes(mp: *anyopaque) callconv(.c) u64 {
+    const m: *Model = @ptrCast(@alignCast(mp));
+    return m.trunk.liveBytes();
+}
+
+/// A customization mechanism's axes: the space it changes, its scope, its lifecycle, its cache impact (derived from its
+/// targets) and whether it can share a batched tick. `BatchVerdict` reads `batching` instead of growing a per-mechanism arm.
+pub const Customization = struct {
+    space: enum { weights, activations } = .weights,
+    scope: enum { model, adapter, slot } = .adapter,
+    lifecycle: enum { attach, forward } = .attach,
+    cache_impact: enum { kv, state, none } = .none,
+    batching: enum { serial_only, batchable } = .batchable,
+};
+
+/// An adapter set's axes: a shared-expert or routed target is serial-only, an attention or hybrid projection touches
+/// cached K/V, and the head leaves it untouched.
+fn adapterCustomization(set: *const @import("trunk.zig").AdapterSet) Customization {
+    var c = customizationOf(set.refs);
+    // Folded sets and a fold that cleared shared refs are serial-only: the per-row path cannot read their merged triples.
+    if (set.folded != null or set.folded_shared_consumed) c.batching = .serial_only;
+    return c;
+}
+
+fn customizationOf(refs: []const @import("trunk.zig").LayerLora) Customization {
+    var c: Customization = .{};
+    for (refs) |row| {
+        if (row.shared_gate != null or row.shared_up != null or row.shared_down != null or
+            row.experts_gate_up != null or row.experts_down != null) c.batching = .serial_only;
+        if (row.lin_qkv != null or row.lin_z != null or row.lin_a != null or row.lin_b != null or row.lin_out != null) c.cache_impact = .state else if (row.q != null or row.k != null or row.v != null or row.o != null) c.cache_impact = .kv;
+    }
+    return c;
+}
+
+test "qwen4_exp customization: a shared or routed target is serial-only, attention touches KV, the head is neutral" {
+    const trunk_mod = @import("trunk.zig");
+    var refs: [1]trunk_mod.LayerLora = [_]trunk_mod.LayerLora{.{}};
+    refs[0].shared_gate = lora.no_ref;
+    try std.testing.expect(customizationOf(&refs).batching == .serial_only);
+    refs[0].shared_gate = null;
+    refs[0].experts_down = lora.no_ref;
+    try std.testing.expect(customizationOf(&refs).batching == .serial_only);
+    refs[0].experts_down = null;
+    refs[0].q = lora.no_ref;
+    try std.testing.expect(customizationOf(&refs).batching == .batchable);
+    try std.testing.expect(customizationOf(&refs).cache_impact == .kv);
+    refs[0].q = null;
+    // The head ref lives on the set, not the layer row: an adapter naming only the head leaves cached K/V untouched.
+    try std.testing.expect(customizationOf(&refs).cache_impact == .none);
+    refs[0].lin_qkv = lora.no_ref;
+    try std.testing.expect(customizationOf(&refs).cache_impact == .state);
+    // A fold that consumed shared refs leaves the set serial-only even though the rows are cleared.
+    var set: trunk_mod.AdapterSet = undefined;
+    set.refs = &.{};
+    set.folded_shared_consumed = true;
+    try std.testing.expect(adapterCustomization(&set).batching == .serial_only);
+    set.folded_shared_consumed = false;
+    set.folded = &.{};
+    try std.testing.expect(adapterCustomization(&set).batching == .serial_only);
+}
+
+/// Runs on the inference thread, serialized with forwards: the armed set and the borrowed handles stay valid for the
+/// scoring pass that follows this call.
+fn adapterHead(mp: *anyopaque, adapter_id: u64, out: *abi.AdapterHeadRef) callconv(.c) abi.Verdict {
+    const m: *Model = @ptrCast(@alignCast(mp));
+    const trunk = &m.trunk;
+    if (adapter_id != 0 and adapter_id != lora.FORCE_BASE_ID) {
+        // Arm the set before borrowing its handles: a failed activation must not leave handles pointing into a set an
+        // eviction tick may free. The set stays armed for the scoring pass that follows.
+        _ = trunk.activateAdapter(adapter_id) catch |e| return Verdict.named(.failed, @errorName(e));
+    }
+    if (trunk.adapterHeadFor(adapter_id)) |r| {
+        m.head_at = r.at;
+        m.head_bt = r.bt;
+        out.at = @ptrCast(&m.head_at);
+        out.bt = @ptrCast(&m.head_bt);
+        return .ok;
+    }
+    // Nothing is borrowed: leave the trunk on the base head and clear any handle a previous call left behind.
+    trunk.deactivateAdapter();
+    m.head_at = .{ .ctx = null };
+    m.head_bt = .{ .ctx = null };
+    out.at = null;
+    out.bt = null;
+    return .ok;
+}
 
 fn trunkWeight(mp: *anyopaque, which: abi.TrunkWeight, out: *quant_abi.Weight) callconv(.c) abi.Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
@@ -188,6 +281,9 @@ pub const Model = struct {
     own: std.ArrayList(*OwnSlot) = .empty,
     recs: std.AutoHashMapUnmanaged(u32, Rec) = .empty,
     meter_buf: [192]u8 = undefined,
+    /// The adapter head handles the `adapter_head` hook hands out (borrowed by the host for one pass).
+    head_at: mlx.mlx_array = .{},
+    head_bt: mlx.mlx_array = .{},
 
     fn rec(m: *Model, id: u32) !*Rec {
         const g = try m.recs.getOrPut(gpa, id);
@@ -336,30 +432,10 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
         log.info("[qwen4-w8a8] declined by model layout, device, settings or memory budget\n", .{});
     }
     m.trunk.prepare();
-    if (lora.launchFor(ctx.model_dir.slice()).any()) try attachLmHeadLora(m, ctx.model_dir.slice());
+    try lora_attach.attach(&m.trunk, ctx.model_dir.slice());
     m.split = BufferSplit.of(ctx.host, command_buffer_mb);
     if (armed) |a| try m.trunk.armGlp(a);
     return m;
-}
-
-/// The launch's `--lora` adapter on `lm_head`, served unfused: the only projection `qwen4_exp`
-/// takes (`--lora-module` is refused, as on `qwen3_5`). The ref lives on the trunk, so every head
-/// site — decode, the joined vocabulary verify and the MTP draft — adds the same delta.
-fn attachLmHeadLora(m: *Model, model_dir: []const u8) !void {
-    var at = (try lora.LaunchAttach.open(model_dir, .qwen4_exp, .bfloat16, m.trunk.s)) orelse return;
-    defer at.deinit();
-    if (at.ad.file.find("lm_head")) |e| {
-        const sh_a = mlx.getShape(e.at);
-        const sh_b = mlx.getShape(e.bt);
-        if (sh_a[0] != m.cfg.hidden_size or sh_b[1] != m.cfg.vocab_size) {
-            log.err("[lora] {s}: lm_head A {any} / B {any} do not fit the projection [{d} -> {d}]\n", .{ model_dir, sh_a, sh_b, m.cfg.hidden_size, m.cfg.vocab_size });
-            return error.LoraShape;
-        }
-        at.taken += 1;
-        m.trunk.lm_head_lora = try lora.textRef(e.at, e.bt, null, 0, e.scale, .bfloat16, m.trunk.s);
-        at.n += 1;
-    }
-    try at.finish(model_dir);
 }
 
 fn unload(mp: *anyopaque) callconv(.c) void {
@@ -424,6 +500,7 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     if (!abi.declaresMode(m.caps, f.mode)) return Verdict.refuse(.unsupported, "qwen4_exp: forward mode not declared");
     if (f.rows == 0) return Verdict.refuse(.failed, "qwen4_exp: a forward of no rows");
     const slots = @max(f.positions.len, 1);
+
     if (f.mode != .batched_rows and slots != 1) return Verdict.refuse(.unsupported, "qwen4_exp: one slot's rows at a time outside batched rows");
     if (f.ids.ctx == null) for (f.tokens.slice()) |t| if (t >= m.cfg.vocab_size) return Verdict.refuse(.failed, "qwen4_exp: token id past the vocabulary");
     // A nested trunk can see its caller's engine context. Only the engine's rank-five angles use it.
@@ -437,9 +514,62 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     // The armed vector steers only a `+glp` request's forward; the engine's direct trunk calls carry plain rows.
     m.trunk.glp_on = f.steered();
     defer m.trunk.glp_on = false;
+    // A tensor-parallel peer's trunk carries no adapter sets: refuse rather than drop its expert deltas.
+    if (f.adapter_id != 0 and f.adapter_id != lora.FORCE_BASE_ID and m.trunk.tp != null)
+        return Verdict.named(.failed, "AdapterNotSupported");
+    _ = m.trunk.activateAdapter(f.adapter_id) catch |e| {
+        log.err("[qwen4_exp] adapter {x} unavailable: {s}\n", .{ f.adapter_id, @errorName(e) });
+        return Verdict.named(.failed, @errorName(e));
+    };
+    defer m.trunk.deactivateAdapter();
+    // The detector counts prompt forwards (a chunked prefill counts each span), whatever `mode` says: a split
+    // prefill's final span arrives as decode. Decode ticks never count.
+    const prompt_forward = f.mode == .prefill or
+        (f.size >= @offsetOf(abi.Forward, "prefill") + @sizeOf(bool) and f.prefill);
+    if (prompt_forward) if (m.trunk.active_adapter) |set| {
+        set.uses += 1;
+        set.window_uses += 1;
+        // Fold only before a fresh single-slot prompt starts: a later chunk or restored prefix already holds KV.
+        if (f.slots.len == 1 and f.positions.len > 0 and f.positions.slice()[0] == 0) m.trunk.foldIfHot(set);
+    };
+    // A batched group may carry one adapter id per row; the projections apply each row's own delta.
+    m.trunk.row_adapter_ids = f.rowAdapterIds().slice();
+    defer m.trunk.row_adapter_ids = &.{};
+    defer m.trunk.freeRowDeltaParts();
+    if (m.trunk.row_adapter_ids.len > 1) {
+        var differs = false;
+        for (m.trunk.row_adapter_ids[1..]) |id| if (id != m.trunk.row_adapter_ids[0]) {
+            differs = true;
+            break;
+        };
+        if (differs) {
+            // The per-row path serves attention, hybrid and head targets: load each row's adapter and refuse one carrying more.
+            for (m.trunk.row_adapter_ids) |id| {
+                if (id == 0 or id == lora.FORCE_BASE_ID) continue;
+                if (m.trunk.adapters.get(id) == null) {
+                    const loader = m.trunk.adapter_loader orelse return Verdict.named(.failed, "UnknownAdapter");
+                    loader(&m.trunk, id) catch |e| {
+                        log.err("[qwen4_exp] adapter {x} unavailable: {s}\n", .{ id, @errorName(e) });
+                        return Verdict.named(.failed, @errorName(e));
+                    };
+                }
+                const set = m.trunk.adapters.get(id) orelse return Verdict.named(.failed, "UnknownAdapter");
+                // A head delta serves per row too (`addRowHeadDelta`); the descriptor decides the rest: a serial-only
+                // mechanism (shared expert, routed experts) refuses the mixed group and the tick serializes it.
+                if (adapterCustomization(set).batching == .serial_only)
+                    return Verdict.refuse(.unsupported, "AdapterMixed");
+            }
+        } else if (m.trunk.row_adapter_ids[0] != f.adapter_id and m.trunk.row_adapter_ids[0] != lora.FORCE_BASE_ID and m.trunk.row_adapter_ids[0] != 0) {
+            // A uniform group naming an adapter the request did not activate would run unadapted: activate it instead.
+            _ = m.trunk.activateAdapter(m.trunk.row_adapter_ids[0]) catch |e| return Verdict.named(.failed, @errorName(e));
+        }
+    }
     const batched_decode = device.naxAvailable() and f.mode == .batched_rows and f.rows == 1 and slots >= 2;
     m.split.target_ops = if (batched_decode) batchOps(device.device(), f.positions.slice()) else 0;
     m.split.follow(batched_decode);
+    if (f.ablation != null and !servesAcross(m.trunk.dist_peer != null, m.trunk.tp != null)) return Verdict.refuse(.unsupported, "qwen4_exp: directional ablation does not run across a Thunderbolt pair");
+    // A joined batch's rows carry one direction per slot; the fold is wired for a single slot's rows.
+    if (f.ablation != null and slots > 1) return Verdict.refuse(.unsupported, "qwen4_exp: directional ablation runs on a single slot only");
     const r = if (f.mode == .batched_rows) runBatched(m, f, out) else runOne(m, f, out, axes);
     r catch |e| {
         if (e == error.ReleaseRequired) return Verdict.refuse(.unsupported, "qwen4_exp: release the slot after an axis-table prefill");
@@ -451,8 +581,13 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
             error.PositionDoesNotFollow => Verdict.refuse(.failed, "qwen4_exp: the position does not follow the slot's state"),
             error.SlotWithoutSsmEntries => Verdict.refuse(.failed, "qwen4_exp: the engine slot carries no recurrent entries"),
             error.StreamedBankTooFewRows => Verdict.named(.failed, @errorName(e)),
+            error.AblationMissingDirections => Verdict.refuse(.failed, "qwen4_exp: an ablation carries strengths but no directions"),
+            error.AblationSlots, error.AblationWidth, error.AblationShape => Verdict.named(.failed, @errorName(e)),
+            // A mixed group the routed/shared path cannot serve falls back to serial in the tick, not a failed tick.
+            error.AdapterMixed => Verdict.refuse(.unsupported, "qwen4_exp: a mixed group serves attention, hybrid and head targets only"),
             error.EngineFailed => Verdict.named(.failed, cause),
-            else => Verdict.refuse(.failed, "qwen4_exp: the forward failed"),
+            // An adapter refusal raised inside a trunk arm crosses by name, so the host answers its 400/503.
+            else => if (err_name.isAdapterError(@errorName(e))) Verdict.named(.failed, @errorName(e)) else Verdict.refuse(.failed, "qwen4_exp: the forward failed"),
         };
     };
     if (m.trunk.streamed_routed) |routed| return streamed.settleOut(routed, f, out);
@@ -500,6 +635,8 @@ fn runOne(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut, axes: ?[]const
     var offset: usize = @intCast(if (f.positions.len > 0) f.positions.slice()[0] else 0);
     var hidden = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(hidden);
+    var final_hidden = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(final_hidden);
     var captured: [64]Array = undefined;
     const cap_ids = f.capture_layers.slice();
     if (cap_ids.len > captured.len) return error.TooManyCaptures;
@@ -520,7 +657,8 @@ fn runOne(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut, axes: ?[]const
         .moe_seq_offset = &offset,
         .ssm_entries = sc.ssm,
         .capture_hidden = null,
-        .capture_hidden_all = if (f.want_hidden and f.logits != .none) &hidden else null,
+        .capture_hidden_all = if (f.want_hidden) &hidden else null,
+        .capture_final_all = if (f.want_hidden) &final_hidden else null,
         .capture_layers = if (cap_ids.len > 0) &cl else null,
         .capture_ssm_seq = f.mode == .verify,
         .vision_embeddings = if (f.media.ctx != null) Array{ .ctx = f.media.ctx } else null,
@@ -550,6 +688,10 @@ fn runOne(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut, axes: ?[]const
     const saved_dflash_bound = m.trunk.config.dflash_bound;
     m.trunk.config.dflash_bound = f.row_exact;
     defer m.trunk.config.dflash_bound = saved_dflash_bound;
+    var abl = try Ablation.fromForward(f);
+    defer if (abl) |*a| a.deinit();
+    m.trunk.ablation = if (abl) |*a| a else null;
+    defer m.trunk.ablation = null;
     const res = m.trunk.forwardQwen4With(&ctx, ids) catch |e| {
         ple.discardDeferredPle(&m.trunk, &ctx);
         return e;
@@ -563,10 +705,32 @@ fn runOne(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut, axes: ?[]const
         _ = mlx.mlx_array_set(&h, res);
         out.hidden = .{ .ctx = h.ctx };
     } else out.logits = .{ .ctx = (try shapeLogits(m, res, f.logits == .all_rows)).ctx };
-    if (f.want_hidden and f.logits != .none) {
-        var h = mlx.mlx_array_new();
-        _ = mlx.mlx_array_set(&h, hidden);
-        out.hidden = .{ .ctx = h.ctx };
+    if (f.want_hidden) {
+        const eng = engineCtx();
+        if (f.logits == .none) {
+            // Head-less: the row's result stays the trunk's final (post-mixer) hidden; the engine's captures get
+            // the PRE-mixer stream the MTP history reads.
+            if (eng.* != null) {
+                if (eng.*.?.capture_hidden_all) |target| try capture.appendOrSet(target, hidden, eng.*.?.capture_hidden_accumulate, m.trunk.s);
+                if (eng.*.?.capture_hidden) |target| {
+                    const hs = mlx.getShape(hidden);
+                    var last = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(last);
+                    try mlx.check(mlx.mlx_slice(&last, hidden, &[_]c_int{ 0, hs[1] - 1, 0 }, 3, &[_]c_int{ hs[0], hs[1], hs[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, m.trunk.s));
+                    _ = mlx.mlx_array_set(target, last);
+                }
+                if (eng.*.?.capture_final_all) |target| try capture.appendOrSet(target, final_hidden, eng.*.?.capture_hidden_accumulate, m.trunk.s);
+            }
+        } else {
+            // A head forward: `out.hidden` carries the stream (the driver fills `capture_hidden*` from it); the
+            // decision head's post-mixer input goes straight into the engine's `capture_final_all` target.
+            var h = mlx.mlx_array_new();
+            _ = mlx.mlx_array_set(&h, hidden);
+            out.hidden = .{ .ctx = h.ctx };
+            if (eng.* != null) {
+                if (eng.*.?.capture_final_all) |target| try capture.appendOrSet(target, final_hidden, eng.*.?.capture_hidden_accumulate, m.trunk.s);
+            }
+        }
     }
     if (out.captured) |dst| for (captured[0..cap_ids.len], 0..) |c, k| {
         var h = mlx.mlx_array_new();
@@ -604,8 +768,12 @@ fn runBatched(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
     defer for (hidden[0..made_hidden]) |h| {
         _ = mlx.mlx_array_free(h);
     };
+    var abl = try Ablation.fromForward(f);
+    defer if (abl) |*a| a.deinit();
     // The legacy tick's PLE gather defers inside it and settles once, before it returns: nothing is left owed.
     if (n > 1 and m.trunk.batchedGdnReady(ptrs[0..n])) {
+        m.trunk.ablation = if (abl) |*a| a else null;
+        defer m.trunk.ablation = null;
         var hrows: ?[]Array = null;
         const got = try m.trunk.forwardMoeBatchedDecode(f.tokens.slice(), ptrs[0..n], cpos[0..n], if (f.want_hidden) &hrows else null);
         defer gpa.free(got);
@@ -616,7 +784,11 @@ fn runBatched(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
             @memcpy(hidden[0..n], hr);
             made_hidden = n;
         }
-    } else for (0..n) |i| {
+    } else {
+        // The serial fallback runs each slot's own forward: the ablation table rides the trunk for every row.
+        m.trunk.ablation = if (abl) |*a| a else null;
+        defer m.trunk.ablation = null;
+        for (0..n) |i| {
         var id: i32 = @intCast(f.tokens.slice()[i]);
         const ids = mlx.mlx_array_new_data(&id, &[_]c_int{ 1, 1 }, 2, .int32);
         defer _ = mlx.mlx_array_free(ids);
@@ -624,7 +796,7 @@ fn runBatched(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
         if (f.want_hidden) {
             hidden[i] = mlx.mlx_array_new();
             made_hidden += 1;
-            ptrs[i].capture_hidden = &hidden[i];
+            ptrs[i].capture_hidden_all = &hidden[i];
         }
         rows[i] = try m.trunk.forwardQwen4With(ptrs[i], ids);
         made += 1;
@@ -633,6 +805,7 @@ fn runBatched(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
         if (m.experts != null) {
             const eval_h = if (f.want_hidden) hidden[i] else mlx.mlx_array{ .ctx = null };
             try m.trunk.evalAndSettleStreamed(&.{ rows[i], eval_h });
+        }
         }
     }
     for (0..n) |i| {
@@ -655,6 +828,17 @@ fn runBatched(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
 fn runBatchedVerify(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
     const n = f.positions.len;
     if (f.ids.ctx == null) return error.BatchShape;
+    // The grouped verify arm serves attention, hybrid and head targets through the single-ref path; a shared-expert
+    // or routed adapter takes the solo path. The explicit-base sentinel is the base trunk, so it keeps the arm.
+    const lora_mod = @import("../../sdk/weights/lora.zig");
+    if (f.adapter_id != 0 and f.adapter_id != lora_mod.FORCE_BASE_ID) {
+        const set = m.trunk.adapters.get(f.adapter_id) orelse return error.AdapterNotSupported;
+        for (set.refs) |row| {
+            // AdapterMixed falls back to the serial verify in the tick; a plain failure would fail the tick.
+            if (row.shared_gate != null or row.shared_up != null or row.shared_down != null or
+                row.experts_gate_up != null or row.experts_down != null) return error.AdapterMixed;
+        }
+    }
     var caches: [MAX_BATCH_ROWS]SlotCaches = undefined;
     var offsets: [MAX_BATCH_ROWS]usize = undefined;
     var cpos: [MAX_BATCH_ROWS]u32 = undefined;
@@ -671,6 +855,10 @@ fn runBatchedVerify(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !voi
     defer _ = mlx.mlx_array_free(last);
     var all = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(all);
+    var abl = try Ablation.fromForward(f);
+    defer if (abl) |*a| a.deinit();
+    m.trunk.ablation = if (abl) |*a| a else null;
+    defer m.trunk.ablation = null;
     const logits = try m.trunk.forwardMoeBatchedVerify(.{ .ctx = f.ids.ctx }, ptrs[0..n], cpos[0..n], &last, &all);
     defer _ = mlx.mlx_array_free(logits);
     for (0..n) |i| {
@@ -682,7 +870,8 @@ fn runBatchedVerify(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !voi
         }
     }
     out.logits = .{ .ctx = (try shapeLogits(m, logits, true)).ctx };
-    out.hidden = .{ .ctx = all.ctx };
+    // Hidden rows are published only when the caller asked (`want_hidden`); otherwise the handle stays null.
+    if (f.want_hidden) out.hidden = .{ .ctx = all.ctx } else _ = mlx.mlx_array_free(all);
 }
 
 /// `xs` stacked on the batch axis (a new array).
@@ -773,6 +962,14 @@ fn residentBytes(p: *const abi.Parsed, model_dir: abi.Str, settings: abi.Str, sh
         defer glp_stack.releaseVector(armed.vector);
         out.* += @import("glp.zig").residentBytes(armed);
     }
+    // Bill the launch adapter's file plus its attached transposed/cast copies (modules bill lazily via live_bytes).
+    const launch_lora = lora.launchFor(model_dir.slice());
+    // The attach holds the file tensors plus transposed copies and f32 transients, as the adapter memory
+    // guard bills it: one owner for the copy count (`lora.attachCopyCount`), a pre-load estimate (the bill
+    // precedes the attach).
+    if (launch_lora.single) |s| {
+        out.* += lora.specFileBytes(s.path) *| lora.attachCopyCount(s.path);
+    }
     if (!c.embedded_ngram) return .ok;
     var mc = toModelConfig(gpa, c, null) catch |e| return Verdict.named(.failed, @errorName(e));
     defer mc.deinit(gpa);
@@ -833,6 +1030,7 @@ test {
     _ = @import("trunk.zig");
     _ = @import("outside.zig");
     _ = trunk_load;
+    _ = @import("ablate.zig");
 }
 
 test "qwen4_exp batched forward: an M-RoPE slot runs at its cache position, its delta left to the rope" {

@@ -19,10 +19,9 @@ attention past `indexer_budget`, an in-checkpoint MTP layer, a Qwen3-VL tower. P
   `oracle_test.zig`; ModelOpt/combined-GDN/ternary arms have their own tests (fixture layouts the tapes lack).
 - `--qwen4-w8a8` and `--qwen4-w8a8=experts` keep the original weights for decode. Bill the copies, honor a declined accelerator and
   keep the two lossy prompt modes in separate SSD and peer-cache namespaces.
-- `--lora` serves an `lm_head` adapter unfused (`trunk.lm_head_lora`): the delta applies at every head
-  site (`lmHeadProject`, the joined vocabulary verify, the draft's row projection), so the MTP draft
-  reads the same adjusted logits. Trunk projections are not targets — an adapter naming one is refused
-  at load (`UnknownAdapterModule`); `--lora-module` is refused as on `qwen3_5`.
+- LoRA/ablation adapters attach unfolded (`lora.zig`, `LayerLora` + `AdapterSet`) to attention, shared/routed experts, hybrid
+  projections and `lm_head`; chat starts on adapter 0, decisions on the launch adapter; requests select `adapters` (names under
+  `MLX_SERVE_ADAPTERS_DIR` or `~/.mlx-serve/adapters`, or an absolute package path); `cache` sets namespace/reuse-stale; shared writes bump base epoch on eviction/reload/fold (committed behavior; the no-epoch dedicated bucket is proposed, not implemented); folded sets, joined verify rows and shared MTP/DSpark/native groups decline adapter rows; adapter rows use stock MTP.
 - P8 DEBT, `engines/mlx/plugin/intree.zig` (in-tree only, delete when the ABI carries these): the MTP head, group
   lanes and the grouped verify run on the plugin's `Trunk` through `MtpHeadRef.qwen4`; the cluster worker runs a
   bare `Trunk` and the plugin reads the Thunderbolt plan (`distributed.planFor`). An ABI-clean head needs:

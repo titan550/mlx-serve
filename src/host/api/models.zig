@@ -24,6 +24,8 @@ const engine_pick = @import("../../sdk/quant/gguf/engine_pick.zig");
 const EngineKind = @import("../engines/served.zig").Kind;
 const media_mod = @import("../media_jobs/gen.zig");
 const lora_stack = @import("../../sdk/weights/lora.zig");
+const base_pin = @import("../../sdk/weights/base_pin.zig");
+const ablation_mod = @import("ablation.zig");
 const metrics = @import("../status.zig");
 const ModelRegistry = model_registry_mod.ModelRegistry;
 const LoadedModel = model_registry_mod.LoadedModel;
@@ -337,10 +339,17 @@ pub fn renderModelEntry(
 
         // The rope recipe the plugin advertises for this pack: a client renders it instead of deciding
         // which arch scales and by how much. Absent when the plugin offers none.
+        const reuse_stale_meta = if (config.kv_reuse_stale_override orelse false) ",\"kv_reuse_stale\":true" else ",\"kv_reuse_stale\":false";
+        const digest_meta: []const u8 = blk: {
+            const raw = ablation_mod.modelDigest(io, entry) orelse break :blk "";
+            const eff = ablation_mod.effectiveModelDigest(io, allocator, entry) orelse break :blk "";
+            break :blk try std.fmt.allocPrint(allocator, ",\"effective_config_sha256\":\"{s}\",\"raw_config_sha256\":\"{s}\"", .{ eff, raw });
+        };
+        defer if (digest_meta.len > 0) allocator.free(digest_meta);
         const extra_meta: ?[]u8 = if (config.scalingRecipe()) |sc|
-            try std.fmt.allocPrint(allocator, "{s},\"yarn\":{{\"overrides\":{s},\"window\":{d}}}", .{ prefill, sc.overrides.slice(), sc.window })
+            try std.fmt.allocPrint(allocator, "{s}{s}{s},\"yarn\":{{\"overrides\":{s},\"window\":{d}}}", .{ prefill, reuse_stale_meta, digest_meta, sc.overrides.slice(), sc.window })
         else
-            null;
+            try std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ prefill, reuse_stale_meta, digest_meta });
         defer if (extra_meta) |meta| allocator.free(meta);
 
         return std.fmt.allocPrint(allocator,
@@ -1121,7 +1130,14 @@ test "renderModelEntry: a ready row advertising a YaRN recipe is one valid JSON 
         try testing.expectEqual(@as(i64, 1_048_576), yarn.get("window").?.integer);
         const text_config = yarn.get("overrides").?.object.get("text_config").?.object;
         try testing.expectEqual(@as(i64, 1_048_576), text_config.get("max_position_embeddings").?.integer);
+        try testing.expect(!parsed.value.object.get("meta").?.object.get("kv_reuse_stale").?.bool);
     }
+    config.kv_reuse_stale_override = true;
+    const row2 = try renderModelEntry(a, io, &entry, null);
+    defer a.free(row2);
+    const parsed2 = try std.json.parseFromSlice(std.json.Value, a, row2, .{});
+    defer parsed2.deinit();
+    try testing.expect(parsed2.value.object.get("meta").?.object.get("kv_reuse_stale").?.bool);
 }
 
 test "appendLoraAliasRows: an alias row names the alias as its id, and only under the launch's model" {

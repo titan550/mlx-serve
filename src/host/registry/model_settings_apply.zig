@@ -22,6 +22,7 @@ pub fn applyModelSettings(config: *ModelConfig, chat_config: *ChatConfig, o: *mo
     config.int8_prefill_override = o.int8_prefill;
     config.qwen4_w8a8_override = o.qwen4_w8a8;
     config.lm_head_mxfp8_override = o.lm_head_mxfp8;
+    config.kv_reuse_stale_override = o.kv_reuse_stale;
     config.ane_override = o.aneChoice();
     config.stream_experts_override = o.stream_experts;
     config.drafter_override = o.drafter;

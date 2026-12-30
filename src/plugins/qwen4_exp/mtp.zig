@@ -797,7 +797,7 @@ pub fn mtpMoeRows(self: *Trunk, x: mlx.mlx_array, mw: *const MoeMlpWeights) !mlx
     routed.shared_expert_gate_w = null;
     const expert_sum = try self.moeMLP(x, &routed);
     defer _ = mlx.mlx_array_free(expert_sum);
-    const down = (try self.moeSharedDown(.mtp_rows, x, mw, &.{})).?;
+    const down = (try self.moeSharedDown(.mtp_rows, x, mw, &.{}, null)).?;
     defer _ = mlx.mlx_array_free(down);
     const gate_logit = try self.mtpProjectionRows(x, mw.shared_expert_gate_w.?, mw.shared_expert_gate_s.?, mw.shared_expert_gate_b.?, false);
     defer _ = mlx.mlx_array_free(gate_logit);
@@ -1048,7 +1048,7 @@ pub fn qwen4MtpForwardBatched(
             break :blk try self.qwen4AttnWith(&bctx, pre.mixed, &fa, &rows[0].st.entry, li, 0, 0, N, 1, false);
         };
         defer _ = mlx.mlx_array_free(attn_out);
-        try self.hcWriteOrDefer(&h, attn_out, pre.inj, N, 1, lw.hc_mlp.?.inject_flat, &pending);
+        try self.hcWriteOrDefer(&h, attn_out, pre.inj, N, 1, lw.hc_mlp.?.inject_flat, &pending, null);
         var pre2 = try self.hcReadPending(&h, &lw.hc_mlp.?, N, 1, &pending);
         defer pre2.deinit();
         const mo_all = switch (lw.mlp) {
@@ -1063,7 +1063,7 @@ pub fn qwen4MtpForwardBatched(
             if (rows.len >= 2) try asyncEvalMtpQsaHistory(self, rows, h);
             return sliceMtpBatchOutputs(self, rows.len, project, h, .{ .ctx = null }, .{ .ctx = null });
         }
-        try self.hcWriteOrDefer(&h, mo_all, pre2.inj, N, 1, .{ .ctx = null }, &pending);
+        try self.hcWriteOrDefer(&h, mo_all, pre2.inj, N, 1, .{ .ctx = null }, &pending, null);
         const mix = try self.hcReadPending(&h, &m.mixer, N, 1, &pending);
         if (mix.inj.ctx != null) _ = mlx.mlx_array_free(mix.inj);
         defer if (mix.mixed.ctx != null) {
@@ -1087,6 +1087,7 @@ pub fn qwen4MtpForwardBatched(
     const attn_out = blk: {
         var attn_in: AttnVerifyInputs = .{};
         defer attn_in.deinit();
+        // The MTP head is a separate module: a trunk adapter's layer refs never land on it.
         if (fa.qkv.w.ctx != null and total_rows > 16) {
             const all = try self.qmatmul(pre.mixed, fa.qkv.w, fa.qkv.s, fa.qkv.b);
             defer _ = mlx.mlx_array_free(all);
@@ -1097,9 +1098,9 @@ pub fn qwen4MtpForwardBatched(
             try fa.qkv.part(&attn_in.k, all, 1, self.s);
             try fa.qkv.part(&attn_in.v, all, 2, self.s);
         } else {
-            attn_in.q = try self.attnProj(pre.mixed, fa.q_w, fa.q_s, fa.q_b, false, li);
-            attn_in.k = try self.attnProj(pre.mixed, fa.k_w, fa.k_s, fa.k_b, false, li);
-            attn_in.v = try self.attnProj(pre.mixed, fa.v_w, fa.v_s, fa.v_b, false, li);
+            attn_in.q = try self.attnProj(pre.mixed, fa.q_w, fa.q_s, fa.q_b, false, li, null, "q");
+            attn_in.k = try self.attnProj(pre.mixed, fa.k_w, fa.k_s, fa.k_b, false, li, null, "k");
+            attn_in.v = try self.attnProj(pre.mixed, fa.v_w, fa.v_s, fa.v_b, false, li, null, "v");
         }
         if (fa.idx_qk_w.ctx != null and !qwen4Standin().attn_qsa) {
             attn_in.idx_qk = try self.qmatmul(pre.mixed, fa.idx_qk_w, fa.idx_qk_s, fa.idx_qk_b);
@@ -1147,7 +1148,7 @@ pub fn qwen4MtpForwardBatched(
             var joined_flat = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(joined_flat);
             try mlx.check(mlx.mlx_reshape(&joined_flat, out_b, &[_]c_int{ 1, total_rows, mlx.getShape(out_b)[2] }, 3, self.s));
-            break :blk try self.attnProj(joined_flat, fa.o_w, fa.o_s, fa.o_b, false, li);
+            break :blk try self.attnProj(joined_flat, fa.o_w, fa.o_s, fa.o_b, false, li, null, "o");
         }
         // Bucket ragged head rows by `seq_len` (at depth=1, at most two buckets: S=2 accepted
         // and S=1 rejected) using one `take_axis` gather per bucket instead of O(N) slices.
@@ -1267,10 +1268,10 @@ pub fn qwen4MtpForwardBatched(
         var joined_flat = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(joined_flat);
         try mlx.check(mlx.mlx_take_axis(&joined_flat, packed_out, perm_arr, 1, self.s));
-        break :blk try self.attnProj(joined_flat, fa.o_w, fa.o_s, fa.o_b, false, li);
+        break :blk try self.attnProj(joined_flat, fa.o_w, fa.o_s, fa.o_b, false, li, null, "o");
     };
     defer _ = mlx.mlx_array_free(attn_out);
-    try self.hcWriteOrDefer(&h, attn_out, pre.inj, 1, total_rows, lw.hc_mlp.?.inject_flat, &pending);
+    try self.hcWriteOrDefer(&h, attn_out, pre.inj, 1, total_rows, lw.hc_mlp.?.inject_flat, &pending, null);
     var pre2 = try self.hcReadPending(&h, &lw.hc_mlp.?, 1, total_rows, &pending);
     defer pre2.deinit();
     const mo_all = switch (lw.mlp) {
@@ -1429,7 +1430,8 @@ pub fn qwen4MtpForwardLive(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stre
     defer _ = mlx.mlx_array_free(attn_out);
     var pending: ?HcPending = null;
     defer if (pending) |*pd| pd.deinit();
-    try self.hcWriteOrDefer(&h, attn_out, pre.inj, batch, seq_len, lw.hc_mlp.?.inject_flat, &pending);
+    // The MTP head drafts unablated: the verify decides every token.
+    try self.hcWriteOrDefer(&h, attn_out, pre.inj, batch, seq_len, lw.hc_mlp.?.inject_flat, &pending, null);
     var pre2 = try self.hcReadPending(&h, &lw.hc_mlp.?, batch, seq_len, &pending);
     defer pre2.deinit();
     const mlp_out = switch (lw.mlp) {
@@ -1458,7 +1460,7 @@ pub fn qwen4MtpForwardLive(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stre
     if (seq_len == 1) {
         // Fold the final mlp hcWrite into m.mixer's fused hcReadPending (WR=1, INJ=0):
         // returns both the updated stream `h` and `mix.mixed` in one dispatch.
-        try self.hcWriteOrDefer(&h, mlp_out, pre2.inj, batch, 1, .{ .ctx = null }, &pending);
+        try self.hcWriteOrDefer(&h, mlp_out, pre2.inj, batch, 1, .{ .ctx = null }, &pending, null);
         mix = try self.hcReadPending(&h, &m.mixer, batch, 1, &pending);
     } else {
         h = try self.hcWrite(h, mlp_out, pre2.inj, batch, seq_len);

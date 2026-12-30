@@ -21,6 +21,7 @@ const GdnVerifyInputs = @import("verify.zig").GdnVerifyInputs;
 const PREFILL_EVAL_MIN_SEQ = @import("../../../engines/mlx/eval_cadence.zig").PREFILL_EVAL_MIN_SEQ;
 const compactConvStateEnabled = checkpoint.compactConvStateEnabled;
 const scalarOf = @import("../../../engines/mlx/load/weights.zig").scalarOf;
+const lora = @import("../../../sdk/weights/lora.zig");
 const materializedOwnedCopy = @import("../../../mlx/array.zig").materializedOwnedCopy;
 const qwen4Standin = @import("../../../sdk/diag/standin.zig").qwen4Standin;
 const standinOnes = @import("../../../sdk/diag/standin.zig").standinOnes;
@@ -53,6 +54,168 @@ const getGdnKernelSeq = kernels.getGdnKernelSeq;
 
 fn widePipeline(gpu: @import("../../../mlx/device.zig").Device, batch: c_int, hk: c_int, hv: c_int, dv: c_int) bool {
     return gpu.nax and gpu.dies == 2 and batch == 1 and hk == 16 and hv == 32 and dv == 128;
+}
+
+/// The active adapter's linear-attention LoRA ref for `field`, null when the adapter names none. The
+/// attach loads them into `LayerLora`, so the GDN forward reads the same row attention does.
+fn linRef(self: *const Trunk, layer_idx: usize, comptime field: []const u8) ?*const lora.Ref {
+    return self.loraRefFor(@intCast(layer_idx), field);
+}
+
+/// Does this layer's adapter change the GDN projections? A fused decode fold reads the joined
+/// matmul in place, so an adapter must decline it rather than serve base-only activations.
+fn linActive(self: *const Trunk, layer_idx: usize) bool {
+    if (linRef(self, layer_idx, "lin_qkv") != null or linRef(self, layer_idx, "lin_z") != null or
+        linRef(self, layer_idx, "lin_out") != null or linRef(self, layer_idx, "lin_a") != null or
+        linRef(self, layer_idx, "lin_b") != null) return true;
+    // A mixed-adapter group carries per-row refs, not an active set; its GDN deltas must decline the fused fold.
+    for (self.row_adapter_ids) |id| {
+        if (id == 0 or id == lora.FORCE_BASE_ID) continue;
+        if (self.refForRow(id, @intCast(layer_idx), "lin_qkv") != null or
+            self.refForRow(id, @intCast(layer_idx), "lin_z") != null or
+            self.refForRow(id, @intCast(layer_idx), "lin_out") != null or
+            self.refForRow(id, @intCast(layer_idx), "lin_a") != null or
+            self.refForRow(id, @intCast(layer_idx), "lin_b") != null) return true;
+    }
+    return false;
+}
+
+/// `*y += delta` for one projection, freeing the base handle on both outcomes. Null refs leave `y` untouched.
+fn addLinDelta(self: *Trunk, x: mlx.mlx_array, y: *mlx.mlx_array, ref: ?*const lora.Ref) !void {
+    const r = ref orelse return;
+    const base = y.*;
+    y.* = .{ .ctx = null };
+    const out = lora.addTo(base, x, &.{r.*}, self.s) catch |e| {
+        _ = mlx.mlx_array_free(base);
+        return e;
+    };
+    _ = mlx.mlx_array_free(base);
+    y.* = out;
+}
+
+fn sliceLast(self: *Trunk, x: mlx.mlx_array, off: c_int, len: c_int) !mlx.mlx_array {
+    const sh = mlx.getShape(x);
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_slice(&out, x, &.{ 0, 0, off }, 3, &.{ sh[0], sh[1], off + len }, 3, &.{ 1, 1, 1 }, 3, self.s));
+    return out;
+}
+
+fn reshape4(self: *Trunk, x: mlx.mlx_array, shape: [4]c_int) !mlx.mlx_array {
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_reshape(&out, x, &shape, 4, self.s));
+    return out;
+}
+
+/// Adapter files name the separate HF projections (`in_proj_qkv` / `in_proj_z`), while a combined
+/// pack stores one per-key-head interleaved `in_proj_qkvz`; reorder the deltas into that layout.
+fn addCombinedQkvzDelta(self: *Trunk, x: mlx.mlx_array, layer_idx: usize, qkvz: *mlx.mlx_array, hk: c_int, dk: c_int, vph: c_int, dv: c_int) !void {
+    const rqkv = linRef(self, layer_idx, "lin_qkv");
+    const rz = linRef(self, layer_idx, "lin_z");
+    if (rqkv == null and rz == null) return;
+    const sh = mlx.getShape(qkvz.*);
+    const B = sh[0];
+    const S = sh[1];
+    const key_dim = hk * dk;
+    const value_dim = hk * vph * dv;
+    const qkv_dim = 2 * key_dim + value_dim;
+    const dtype = mlx.mlx_array_dtype(x);
+    const dqkv = if (rqkv) |r| try lora.delta(x, r.*, self.s) else blk: {
+        var z = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(z);
+        try mlx.check(mlx.mlx_zeros(&z, &.{ B, S, qkv_dim }, 3, dtype, self.s));
+        break :blk z;
+    };
+    defer _ = mlx.mlx_array_free(dqkv);
+    const dz = if (rz) |r| try lora.delta(x, r.*, self.s) else blk: {
+        var z = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(z);
+        try mlx.check(mlx.mlx_zeros(&z, &.{ B, S, value_dim }, 3, dtype, self.s));
+        break :blk z;
+    };
+    defer _ = mlx.mlx_array_free(dz);
+    const q3 = try sliceLast(self, dqkv, 0, key_dim);
+    defer _ = mlx.mlx_array_free(q3);
+    const k3 = try sliceLast(self, dqkv, key_dim, key_dim);
+    defer _ = mlx.mlx_array_free(k3);
+    const v3 = try sliceLast(self, dqkv, 2 * key_dim, value_dim);
+    defer _ = mlx.mlx_array_free(v3);
+    const q4 = try reshape4(self, q3, .{ B, S, hk, dk });
+    defer _ = mlx.mlx_array_free(q4);
+    const k4 = try reshape4(self, k3, .{ B, S, hk, dk });
+    defer _ = mlx.mlx_array_free(k4);
+    const v4 = try reshape4(self, v3, .{ B, S, hk, vph * dv });
+    defer _ = mlx.mlx_array_free(v4);
+    const z4 = try reshape4(self, dz, .{ B, S, hk, vph * dv });
+    defer _ = mlx.mlx_array_free(z4);
+    const parts = [_]mlx.mlx_array{ q4, k4, v4, z4 };
+    const vec = mlx.mlx_vector_array_new_data(&parts, parts.len);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var joined4 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(joined4);
+    try mlx.check(mlx.mlx_concatenate_axis(&joined4, vec, 3, self.s));
+    var joined3 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(joined3);
+    try mlx.check(mlx.mlx_reshape(&joined3, joined4, &.{ B, S, hk * (2 * dk + 2 * vph * dv) }, 3, self.s));
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_add(&out, qkvz.*, joined3, self.s));
+    _ = mlx.mlx_array_free(qkvz.*);
+    qkvz.* = out;
+}
+
+fn addCombinedBaDelta(self: *Trunk, x: mlx.mlx_array, layer_idx: usize, ba: *mlx.mlx_array, hk: c_int, vph: c_int) !void {
+    const rb = linRef(self, layer_idx, "lin_b");
+    const ra = linRef(self, layer_idx, "lin_a");
+    if (rb == null and ra == null) return;
+    const sh = mlx.getShape(ba.*);
+    const B = sh[0];
+    const S = sh[1];
+    const hv = hk * vph;
+    const dtype = mlx.mlx_array_dtype(x);
+    const db = if (rb) |r| try lora.delta(x, r.*, self.s) else blk: {
+        var z = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(z);
+        try mlx.check(mlx.mlx_zeros(&z, &.{ B, S, hv }, 3, dtype, self.s));
+        break :blk z;
+    };
+    defer _ = mlx.mlx_array_free(db);
+    const da = if (ra) |r| try lora.delta(x, r.*, self.s) else blk: {
+        var z = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(z);
+        try mlx.check(mlx.mlx_zeros(&z, &.{ B, S, hv }, 3, dtype, self.s));
+        break :blk z;
+    };
+    defer _ = mlx.mlx_array_free(da);
+    const b4 = try reshape4(self, db, .{ B, S, hk, vph });
+    defer _ = mlx.mlx_array_free(b4);
+    const a4 = try reshape4(self, da, .{ B, S, hk, vph });
+    defer _ = mlx.mlx_array_free(a4);
+    const parts = [_]mlx.mlx_array{ b4, a4 };
+    const vec = mlx.mlx_vector_array_new_data(&parts, parts.len);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var joined4 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(joined4);
+    try mlx.check(mlx.mlx_concatenate_axis(&joined4, vec, 3, self.s));
+    var joined3 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(joined3);
+    try mlx.check(mlx.mlx_reshape(&joined3, joined4, &.{ B, S, 2 * hv }, 3, self.s));
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_add(&out, ba.*, joined3, self.s));
+    _ = mlx.mlx_array_free(ba.*);
+    ba.* = out;
+}
+
+/// out_proj with the layer's `lin_out` delta applied.
+fn outProj(self: *Trunk, x: mlx.mlx_array, la: *const LinearAttnWeights, layer_idx: usize) !mlx.mlx_array {
+    if (self.foldedFor(@intCast(layer_idx), "lin_out")) |t| return self.qmatmul(x, t.w, t.s, t.b);
+    const y = try self.qmatmul(x, la.out_w, la.out_s, la.out_b);
+    if (self.row_adapter_ids.len > 0) return self.addRowDeltas(y, x, @intCast(layer_idx), "lin_out");
+    var out = y;
+    try addLinDelta(self, x, &out, linRef(self, layer_idx, "lin_out"));
+    return out;
 }
 
 pub fn gatedDeltaNet(
@@ -112,14 +275,19 @@ pub fn gatedDeltaNetProjected(
     const fold_decode = !self.spec_capture_ssm and seq_len == 1 and (foldWidth(batch, la.in.w.ctx != null) or sparse_rm != null) and
         batch <= gdn_decode.recurMaxBatch() and projected == null and
         ssm.initialized and ssm.ssm_state.ctx != null and kernel == 4 and
-        gdnDecodeRecurEnabled() and naxAvailable();
+        gdnDecodeRecurEnabled() and naxAvailable() and !linActive(self, layer_idx);
     // Wide verify rows (>16) already bypass the M<=16 verify tile; join la.in into one GEMM
     // and let `recurSeqFoldJoined` read it in place without slicing or contiguous copies.
+    // LoRA linear deltas bypass the folded path (`linActive`), matching fold_decode.
     const fold_verify_joined = self.spec_capture_ssm and seq_len >= 1 and seq_len <= gdn_decode.FOLD_MAX_SEQ and
         batch * seq_len > 16 and batch <= gdn_decode.recurMaxBatch() and projected == null and
         la.in.w.ctx != null and ssm.initialized and ssm.ssm_state.ctx != null and kernel == 4 and
-        gdnDecodeRecurEnabled() and gdnVerifyFoldEnabled() and naxAvailable();
+        gdnDecodeRecurEnabled() and gdnVerifyFoldEnabled() and naxAvailable() and !linActive(self, layer_idx);
     if (projected) |values| {
+        if (linActive(self, layer_idx)) {
+            // Adapter deltas ride the projection path; recompute rather than use base-only slices.
+            return self.gatedDeltaNetProjected(x, la, ssm, layer_idx, batch, seq_len, is_prefill, null, skip_output);
+        }
         qkv = values.qkv;
         z_proj = values.z;
         a_proj = values.a;
@@ -128,8 +296,9 @@ pub fn gatedDeltaNetProjected(
         // Combined QKVZ: output is interleaved by key-head groups.
         // Reshape to [B, S, nk, per_head], split per-head into q/k/v/z, then flatten back.
         const vph = @divExact(num_v_heads, num_k_heads); // value heads per key head group
-        const qkvz_raw = try self.qmatmul(x, la.qkv_w, la.qkv_s, la.qkv_b);
+        var qkvz_raw = try self.qmatmul(x, la.qkv_w, la.qkv_s, la.qkv_b);
         defer _ = mlx.mlx_array_free(qkvz_raw);
+        try addCombinedQkvzDelta(self, x, layer_idx, &qkvz_raw, num_k_heads, dk, vph, dv);
         const per_head = dk + dk + vph * dv + vph * dv;
         const gh_shape = [_]c_int{ batch, seq_len, num_k_heads, per_head };
         var qkvz_g = mlx.mlx_array_new();
@@ -179,8 +348,9 @@ pub fn gatedDeltaNetProjected(
         try mlx.check(mlx.mlx_concatenate_axis(&qkv, qkv_vec, 2, self.s));
 
         // Combined BA: interleaved by key-head groups
-        const ba_raw = try self.qmatmul(x, la.b_w, la.b_s, la.b_b);
+        var ba_raw = try self.qmatmul(x, la.b_w, la.b_s, la.b_b);
         defer _ = mlx.mlx_array_free(ba_raw);
+        try addCombinedBaDelta(self, x, layer_idx, &ba_raw, num_k_heads, vph);
         const ba_per_head = vph * 2;
         const ba_shape = [_]c_int{ batch, seq_len, num_k_heads, ba_per_head };
         var ba_g = mlx.mlx_array_new();
@@ -238,6 +408,23 @@ pub fn gatedDeltaNetProjected(
         } else {
             a_proj = try self.qmatmul(x, la.a_w, la.a_s, la.a_b);
             b_proj = try self.qmatmul(x, la.b_w, la.b_s, la.b_b);
+        }
+    }
+    // Separate projections take the adapter's per-projection deltas directly; the joined row-group
+    // path splits first, so the same refs apply to the split views. A fused decode fold reads the
+    // joined matmul in place and is declined above when an adapter is armed.
+    if (projected == null and !la.combined_proj and !fold_decode) {
+        if (self.row_adapter_ids.len > 0) {
+            // A mixed group applies each row's own delta to the four projections.
+            qkv = try self.addRowDeltas(qkv, x, @intCast(layer_idx), "lin_qkv");
+            z_proj = try self.addRowDeltas(z_proj, x, @intCast(layer_idx), "lin_z");
+            a_proj = try self.addRowDeltas(a_proj, x, @intCast(layer_idx), "lin_a");
+            b_proj = try self.addRowDeltas(b_proj, x, @intCast(layer_idx), "lin_b");
+        } else {
+            try addLinDelta(self, x, &qkv, linRef(self, layer_idx, "lin_qkv"));
+            try addLinDelta(self, x, &z_proj, linRef(self, layer_idx, "lin_z"));
+            try addLinDelta(self, x, &a_proj, linRef(self, layer_idx, "lin_a"));
+            try addLinDelta(self, x, &b_proj, linRef(self, layer_idx, "lin_b"));
         }
     }
     // Scale scalars + the parameter-free rms_norm ones-weight (mlx-c
@@ -300,7 +487,7 @@ pub fn gatedDeltaNetProjected(
                 decode_fused.gdn_decode_fold_engaged = true;
                 log.info("[gdn] decode fold engaged: B={d} Hk={d} Hv={d} joined={}\n", .{ batch, num_k_heads, num_v_heads, joined != null });
             }
-            return if (skip_output) standinRef(f.gated) else self.qmatmul(f.gated, la.out_w, la.out_s, la.out_b);
+            return if (skip_output) standinRef(f.gated) else try outProj(self, f.gated, la, layer_idx);
         }
         // Fallback when recurFold declines: slice joined `in_all` lazily.
         if (in_all.ctx != null and qkv.ctx == null) {
@@ -353,7 +540,7 @@ pub fn gatedDeltaNetProjected(
             decode_fused.gdn_decode_recur_engaged = true;
             log.info("[gdn] decode recur engaged: Hk={d} Hv={d} gate={s}\n", .{ num_k_heads, num_v_heads, "sigmoid" });
         }
-        return if (skip_output) standinRef(flat) else self.qmatmul(flat, la.out_w, la.out_s, la.out_b);
+        return if (skip_output) standinRef(flat) else try outProj(self, flat, la, layer_idx);
     }
 
     // MTP verify rows (spec capture, 2 <= S <= 8): the same kernel over S
@@ -407,7 +594,7 @@ pub fn gatedDeltaNetProjected(
                 decode_fused.gdn_verify_fold_engaged = true;
                 log.info("[gdn] verify fold engaged: S={d} Hk={d} Hv={d}\n", .{ seq_len, num_k_heads, num_v_heads });
             }
-            return if (skip_output) standinRef(f.gated) else self.qmatmul(f.gated, la.out_w, la.out_s, la.out_b);
+            return if (skip_output) standinRef(f.gated) else try outProj(self, f.gated, la, layer_idx);
         }
         // Fallback when recurSeqFoldJoined declines: slice joined `in_all` lazily.
         if (in_all.ctx != null and qkv.ctx == null) {
@@ -463,7 +650,7 @@ pub fn gatedDeltaNetProjected(
             decode_fused.gdn_verify_recur_engaged = true;
             log.info("[gdn] verify recur engaged: S={d} Hk={d} Hv={d}\n", .{ seq_len, num_k_heads, num_v_heads });
         }
-        return if (skip_output) standinRef(flat) else self.qmatmul(flat, la.out_w, la.out_s, la.out_b);
+        return if (skip_output) standinRef(flat) else try outProj(self, flat, la, layer_idx);
     }
 
     if (self.deferred_rollback_idx.ctx != null and ssm.spec_state_seq.ctx != null) {
@@ -805,7 +992,7 @@ pub fn gatedDeltaNetProjected(
         if (self.gdn_eps == null) self.gdn_eps = mlx.mlx_array_new_float(cfg.rms_norm_eps);
         if (try gdnNormGateFused(self.s, y_bthd, z_proj, 0, value_dim, la.norm_w, self.gdn_eps.?, false, num_v_heads, dv, batch, seq_len)) |flat| {
             defer _ = mlx.mlx_array_free(flat);
-            return if (skip_output) standinRef(flat) else self.qmatmul(flat, la.out_w, la.out_s, la.out_b);
+            return if (skip_output) standinRef(flat) else try outProj(self, flat, la, layer_idx);
         }
     }
 
@@ -836,7 +1023,7 @@ pub fn gatedDeltaNetProjected(
     defer _ = mlx.mlx_array_free(out_flat);
     try mlx.check(mlx.mlx_reshape(&out_flat, out_gated, &out_flat_shape, 3, self.s));
 
-    return if (skip_output) standinRef(out_flat) else self.qmatmul(out_flat, la.out_w, la.out_s, la.out_b);
+    return if (skip_output) standinRef(out_flat) else try outProj(self, out_flat, la, layer_idx);
 }
 
 /// QWEN4_GDN_CHECK=1: run the composed prework beside the fused kernel
@@ -1092,6 +1279,99 @@ test "qwen4 GDN decode fold reads a joined solo projection without changing the 
     try std.testing.expect(!foldWidth(2, true));
     try std.testing.expect(!foldWidth(3, true));
     try std.testing.expect(foldWidth(4, false));
+}
+
+fn gdnTestBf16(a: std.mem.Allocator, r: std.Random, dims: []const c_int, st: mlx.mlx_stream) !mlx.mlx_array {
+    var n: usize = 1;
+    for (dims) |x| n *= @intCast(x);
+    const host = try a.alloc(f32, n);
+    defer a.free(host);
+    for (host) |*v| v.* = r.floatNorm(f32) * 0.25;
+    const ff = mlx.mlx_array_new_data(host.ptr, dims.ptr, @intCast(dims.len), .float32);
+    defer _ = mlx.mlx_array_free(ff);
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_astype(&out, ff, .bfloat16, st));
+    try mlx.check(mlx.mlx_array_eval(out));
+    return out;
+}
+
+fn gdnTestReadF32(a: std.mem.Allocator, arr: mlx.mlx_array, s: mlx.mlx_stream) ![]f32 {
+    var f = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(f);
+    try mlx.check(mlx.mlx_astype(&f, arr, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(f));
+    const n: usize = mlx.mlx_array_size(f);
+    const out = try a.alloc(f32, n);
+    const p = mlx.mlx_array_data_float32(f) orelse return error.NoData;
+    @memcpy(out, p[0..n]);
+    return out;
+}
+
+test "qwen4 GDN combined qkvz delta: the adapter's separate projections reorder into the interleaved layout" {
+    // Bar: a delta built from `in_proj_qkv` alone lands per key-head as q,k,v,z, and z stays the base row.
+    const testing = std.testing;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const trunk_mod = @import("../trunk.zig");
+    const D: c_int = 8;
+    const R: c_int = 4;
+    const hk: c_int = 2;
+    const dk: c_int = 2;
+    const vph: c_int = 2;
+    const dv: c_int = 2;
+    const key_dim = hk * dk;
+    const value_dim = hk * vph * dv;
+    const qkv_dim = 2 * key_dim + value_dim;
+    const joined = hk * (2 * dk + 2 * vph * dv);
+    var prng = std.Random.DefaultPrng.init(11);
+    const rnd = prng.random();
+    const x = try gdnTestBf16(testing.allocator, rnd, &.{ 1, 1, D }, s);
+    defer _ = mlx.mlx_array_free(x);
+    const at = try gdnTestBf16(testing.allocator, rnd, &.{ D, R }, s);
+    defer _ = mlx.mlx_array_free(at);
+    const bt = try gdnTestBf16(testing.allocator, rnd, &.{ R, qkv_dim }, s);
+    defer _ = mlx.mlx_array_free(bt);
+    var qkvz = try gdnTestBf16(testing.allocator, rnd, &.{ 1, 1, joined }, s);
+    defer _ = mlx.mlx_array_free(qkvz);
+    const base = try gdnTestReadF32(testing.allocator, qkvz, s);
+    defer testing.allocator.free(base);
+    var row: trunk_mod.LayerLora = .{};
+    row.lin_qkv = .{ .at = at, .bt = bt, .scale = 1.0 };
+    var refs = [_]trunk_mod.LayerLora{row};
+    var set: trunk_mod.AdapterSet = .{ .id = 7, .refs = &refs };
+    // `addCombinedQkvzDelta` reads only `s` and `active_adapter`; any edit that touches another field
+    // must give this fixture that field, or the test reads undefined memory.
+    var t: Trunk = undefined;
+    t.s = s;
+    t.active_adapter = &set;
+    try addCombinedQkvzDelta(&t, x, 0, &qkvz, hk, dk, vph, dv);
+    const got = try gdnTestReadF32(testing.allocator, qkvz, s);
+    defer testing.allocator.free(got);
+    const xh = try gdnTestReadF32(testing.allocator, x, s);
+    defer testing.allocator.free(xh);
+    const ah = try gdnTestReadF32(testing.allocator, at, s);
+    defer testing.allocator.free(ah);
+    const bh = try gdnTestReadF32(testing.allocator, bt, s);
+    defer testing.allocator.free(bh);
+    var delta: [16]f32 = undefined;
+    for (0..@intCast(qkv_dim)) |o| {
+        var acc: f32 = 0;
+        for (0..@intCast(R)) |r| {
+            var inner: f32 = 0;
+            for (0..@intCast(D)) |d| inner += xh[d] * ah[d * @as(usize, @intCast(R)) + r];
+            acc += inner * bh[r * @as(usize, @intCast(qkv_dim)) + o];
+        }
+        delta[o] = acc;
+    }
+    const per_head = 2 * dk + 2 * vph * dv;
+    for (0..@intCast(hk)) |h| {
+        const block = h * @as(usize, @intCast(per_head));
+        for (0..@intCast(dk)) |j| try testing.expectApproxEqAbs(delta[h * @as(usize, @intCast(dk)) + j], got[block + j] - base[block + j], 0.02);
+        for (0..@intCast(dk)) |j| try testing.expectApproxEqAbs(delta[@as(usize, @intCast(key_dim)) + h * @as(usize, @intCast(dk)) + j], got[block + @as(usize, @intCast(dk)) + j] - base[block + @as(usize, @intCast(dk)) + j], 0.02);
+        for (0..@intCast(vph * dv)) |j| try testing.expectApproxEqAbs(delta[2 * @as(usize, @intCast(key_dim)) + h * @as(usize, @intCast(vph * dv)) + j], got[block + 2 * @as(usize, @intCast(dk)) + j] - base[block + 2 * @as(usize, @intCast(dk)) + j], 0.02);
+        for (0..@intCast(vph * dv)) |j| try testing.expectEqual(@as(f32, 0), got[block + 2 * @as(usize, @intCast(dk)) + @as(usize, @intCast(vph * dv)) + j] - base[block + 2 * @as(usize, @intCast(dk)) + @as(usize, @intCast(vph * dv)) + j]);
+    }
 }
 
 test "qwen4 GDN prefill doubles the value tile only on the measured dual-die geometry" {

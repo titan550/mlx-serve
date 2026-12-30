@@ -4,11 +4,48 @@ const std = @import("std");
 const abi = @import("../../abi/engine.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const transformer_mod = @import("transformer.zig");
+const lora = @import("../../sdk/weights/lora.zig");
 const generate_mod = @import("generate.zig");
 const rp_mod = @import("../../sdk/grammar/protocol.zig");
 const drafter_mod = @import("../../plugins/gemma4/assistant_drafter.zig");
 const model_mod = @import("../../sdk/config/model.zig");
 const prefix_cache_mod = @import("cache/prefix_cache.zig");
+const env = @import("../../env.zig");
+const log = @import("../../sdk/util/log.zig");
+const os_mutex = @import("../../sdk/util/os_mutex.zig");
+
+/// Adapter ids whose shared-KV engagement was already logged, so the line is a signal, not a trace.
+/// Ids are unique per registered adapter; at most 8 are tracked, and a full ring evicts its oldest.
+const SharedKvLogState = struct {
+    mutex: os_mutex.Mutex = .{},
+    ids: [8]u64 = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
+    count: usize = 0,
+    next: usize = 0,
+};
+pub const shared_kv_log = @import("../../sdk/util/shared.zig").Shared(SharedKvLogState, "adapter_shared_kv_log", .{}, @This());
+
+/// One-shot log for a model-scoped reuse-stale setting that the hybrid guard falls back to rebuild on.
+var reuse_stale_fallback_logged = std.atomic.Value(bool).init(false);
+
+/// `next == count % len` while the ring fills; once full, `next` rotates FIFO.
+/// Takes no lock itself; the caller must hold `st.mutex` when `st` is the shared state.
+fn ringInsert(st: *SharedKvLogState, id: u64) bool {
+    for (st.ids[0..st.count]) |seen| if (seen == id) return false;
+    st.ids[st.next] = id;
+    st.next = (st.next + 1) % st.ids.len;
+    if (st.count < st.ids.len) st.count += 1;
+    return true;
+}
+
+fn logSharedKvOnce(id: u64) void {
+    // The explicit-base sentinel names no adapter: it must not log as one.
+    if (id == 0 or id == lora.FORCE_BASE_ID) return;
+    const st = shared_kv_log.get();
+    st.mutex.lock();
+    const should_log = ringInsert(st, id);
+    st.mutex.unlock();
+    if (should_log) log.info("[cache] adapter shared-KV armed (adapter={d})\n", .{id});
+}
 const glp = @import("../../sdk/weights/glp.zig");
 const metrics_mod = @import("../../host/metrics/metrics.zig");
 const params_mod = @import("../../host/gpu_thread/params.zig");
@@ -42,6 +79,55 @@ pub const NextResult = union(enum) {
 };
 
 /// Per-request state. Owned by the Scheduler from `submit` until `complete`.
+fn adapterIdentity(path: []const u8, scale: ?f32, manifest_hash: u64) !u64 {
+    var h = std.hash.Wyhash.init(0x6164_6170_7465_7221);
+    if (!lora.hashAdapterWithManifest(&h, path, scale, manifest_hash)) return error.AdapterIdentityUnavailable;
+    return h.final() | 1;
+}
+
+/// The prefix-cache namespace for an adapter id under the effective policies. Called once at admission so the
+/// epoch is captured for the request's whole life: a shared-written identity's later eviction/fold moves the
+/// base epoch, and an in-flight request must still write under the epoch it started with.
+pub fn namespaceFor(id: u64, shared: bool, reuse: bool, base_epoch: ?u64) u64 {
+    const base = base_epoch orelse lora.adapterCacheEpoch(0);
+    if (id == 0 or id == lora.FORCE_BASE_ID or reuse or shared) return base;
+    if (lora.runtimeCacheImpact(id) == .none) return base;
+    return withFoldEpoch(lora.mixAdapterEpoch(id, lora.adapterCacheEpoch(id)), id);
+}
+
+/// The adapter's cache identity — path, CLI scale, config digest and weights mtime — for the launch
+/// adapter (`--lora`), the module whose alias hash is `adapter_id` (`--lora-module`) or a runtime
+/// adapter id; 0 when none applies.
+/// An adapter identity mixed with the fold epoch: a fold changes the weights, so its KV entries must not match.
+fn withFoldEpoch(ident: u64, adapter_id: u64) u64 {
+    if (ident == 0) return 0;
+    const epoch = lora.foldEpoch(adapter_id);
+    if (epoch == 0) return ident;
+    var h = std.hash.Wyhash.init(ident);
+    h.update(&std.mem.toBytes(epoch));
+    const v = h.final();
+    return if (v == 0) 1 else v;
+}
+
+fn adapterCacheIdentity(model_dir: []const u8, adapter_id: u64, per_request: bool) !u64 {
+    const launch = lora.launchFor(model_dir);
+    if (adapter_id == lora.FORCE_BASE_ID) return 0;
+    // Adapter 0 is the base trunk: a folded launch adapter is part of the load, so it needs no variant.
+    if (adapter_id == 0) return 0;
+    if (launch.single) |single| {
+        if (adapter_id == lora.launchAdapterId(model_dir)) return withFoldEpoch(if (launch.single_identity != 0) launch.single_identity else try adapterIdentity(single.path, single.scale, single.manifest_hash), adapter_id);
+    }
+    for (launch.modules) |mod| {
+        if (mod.id == adapter_id) return withFoldEpoch(if (mod.identity != 0) mod.identity else try adapterIdentity(mod.path, mod.scale, mod.manifest_hash), adapter_id);
+    }
+    if (lora.runtimeIdentity(adapter_id)) |ident| {
+        if (!per_request) return error.AdapterNotSupported;
+        return withFoldEpoch(ident, adapter_id);
+    }
+    if (per_request) return error.AdapterIdentityUnavailable;
+    return 0;
+}
+
 pub const Slot = struct {
     allocator: std.mem.Allocator,
     /// io reference for Stopwatch / async-eval (captured from Scheduler).
@@ -79,6 +165,13 @@ pub const Slot = struct {
     /// Hot-cache entry this request restored from (`LookupResult.entry_id`).
     restored_entry: u64 = 0,
     skip_prefix_cache: bool = false,
+    /// Captured at init: the effective namespace policy (request override or operator default).
+    adapter_shared_kv: bool = false,
+    /// Captured at init: the effective reuse-stale policy, so its namespace is the base epoch.
+    adapter_reuse_stale: bool = false,
+    /// Captured at init: the epoch namespace this request reads and writes. An epoch bump from another adapter's
+    /// eviction/fold never moves an in-flight request's namespace.
+    cache_namespace: u64 = 0,
     /// What the request changes about the model's state (`ModuleBinding.variant`; a directional ablation's key): a
     /// module-owned cache keys its entries by it, the KV prefix cache is neither read nor written.
     cache_variant: u64 = 0,
@@ -92,6 +185,12 @@ pub const Slot = struct {
     mrope_pos: ?[]const i32,
     mrope_total: usize,
     mrope_delta: i32,
+    /// Capture the full post-final-norm hidden for a decision request.
+    capture_hidden: bool = false,
+    /// Runtime registry id this slot pins until deinit (0 = none).
+    pinned_adapter: u64 = 0,
+    /// The post-mixer final hidden for a decision request.
+    decision_final: mlx.mlx_array = .{ .ctx = null },
 
     /// Forward context backed by the fields above. Initialized in `init`
     /// and aliased by the Generator's own `ctx` field at prefill time.
@@ -315,6 +414,67 @@ pub const Slot = struct {
         const eos_owned = try allocator.dupe(u32, params.eos_token_ids);
         errdefer allocator.free(eos_owned);
 
+        // A `lora_per_request` plugin reads `Forward.adapter_id` (0 = base trunk); every other plugin
+        // applies its launch `--lora` to every forward.
+        const per_request = if (config.plugin) |b| b.parsed.caps.lora_per_request else false;
+
+        const shared_kv = if (params.cache_shared) |v| v else env.on(.MLX_SERVE_ADAPTER_SHARED_KV);
+        const request_reuse_stale = params.kv_reuse_stale_request;
+        const request_reuse_true = request_reuse_stale orelse false;
+        const model_reuse_stale = if (request_reuse_stale == null) (params.model.config != null and (params.model.config.?.kv_reuse_stale_override orelse false)) else false;
+        // Cache impact is classified once at registration. `.none` (no trunk target) may share the base namespace;
+        // `.state` touches recurrent state and must not; anything else is KV-affecting.
+        const real_adapter = params.adapter_id != 0 and params.adapter_id != lora.FORCE_BASE_ID;
+        const impact = if (real_adapter) lora.runtimeCacheImpact(params.adapter_id) else .kv;
+        const kv_neutral = real_adapter and impact == .none;
+        const state_affecting = real_adapter and impact == .state;
+        // A hybrid model's recurrent state compounds across steps, unlike plain attention KV: an explicit request value
+        // is refused by name even without an adapter; a model-scoped default is ignored instead of failing every
+        // request. A state-affecting adapter is blocked the same way.
+        const reuse_stale_blocked = ssm_entries != null or (real_adapter and state_affecting);
+        if (request_reuse_true and reuse_stale_blocked) {
+            log.err("[kv] reuse-stale refused: this model's recurrent state compounds across steps\n", .{});
+            return error.KvReuseStaleHybrid;
+        }
+        if (model_reuse_stale and reuse_stale_blocked and !reuse_stale_fallback_logged.swap(true, .monotonic)) {
+            log.info("[kv] reuse-stale setting ignored on this hybrid model: adapters rebuild their K/V\n", .{});
+        }
+        const reuse_stale_active = (request_reuse_true or model_reuse_stale) and !reuse_stale_blocked;
+        // Pin before resolving the identity: an LRU tick must not evict the adapter between the router's
+        // registration and this slot.
+        const pinned_adapter = lora.pinRuntimeAdapter(params.adapter_id);
+        errdefer if (pinned_adapter) lora.unpinRuntimeAdapter(params.adapter_id);
+        // The adapter digest keys its KV entries apart from the base model's.
+        const cache_variant = blk: {
+            // The host folds the strength into the key and forces it nonzero; a directly built slot
+            // must not collapse to the base variant, so the low bit is set here too.
+            const abl_v: u64 = if (params.ablation) |a| a.key | 1 else 0;
+            const glp_v: u64 = if (params.glp) glp.cache_variant else 0;
+            // The adapter identity keys on the request's adapter id, never on the ablation key: an ablation
+            // plus a module adapter must not collapse to the ablation-only variant.
+            // reuse-stale: the request opts into reusing K/V written under another adapter identity (opt-in, lossy),
+            // so the adapter's variant collapses to the base's and the mismatch is logged. A head-only adapter (no
+            // trunk target) is KV-neutral and shares the base namespace without the lossy opt-in.
+            // Shared-namespace requests use the base variant key: adapter identity is excluded while ablation/GLP stay.
+            const identity = if (reuse_stale_active or shared_kv or kv_neutral) 0 else try adapterCacheIdentity(params.model.path, params.adapter_id, per_request);
+            // 0 stays the base model's sentinel; every other tuple is hashed (not XOR-ed, which collides) and
+            // forced nonzero so an adapter request can never read the base model's entries.
+            // reuse-stale collapses the adapter key too, so an adapter reuses K/V written under any adapter identity.
+            const adapter_key: u64 = if (reuse_stale_active or shared_kv or kv_neutral or !real_adapter) 0 else
+                lora.mixAdapterEpoch(params.adapter_id, lora.adapterCacheEpoch(params.adapter_id));
+            if (abl_v == 0 and adapter_key == 0 and glp_v == 0 and identity == 0) break :blk 0;
+            var h = std.hash.Wyhash.init(0x7661_7269_616e_7421);
+            h.update(&std.mem.toBytes(abl_v));
+            h.update(&std.mem.toBytes(adapter_key));
+            h.update(&std.mem.toBytes(glp_v));
+            h.update(&std.mem.toBytes(identity));
+            const v = h.final();
+            break :blk if (v == 0) 1 else v;
+        };
+        if (reuse_stale_active and real_adapter) {
+            log.info("[kv] reuse-stale: adapter {d} reuses cached K/V written under another identity (opt-in, lossy)\n", .{params.adapter_id});
+        }
+        const namespace = namespaceFor(params.adapter_id, shared_kv, reuse_stale_active, params.adapter_base_epoch);
         slot.* = .{
             .allocator = allocator,
             .io = io,
@@ -398,10 +558,16 @@ pub const Slot = struct {
             .logprobs_buf = .empty,
             .prompt_logprobs = params.prompt_logprobs,
             .prompt_logprobs_buf = .empty,
+            // An adapter keys its own cache namespace; sharing the base one is the opt-in lossy arm.
             .skip_prefix_cache = params.prompt_logprobs,
-            .cache_variant = (if (params.ablation) |a| a.key else params.adapter_id) ^ (if (params.glp) glp.cache_variant else 0),
+            .adapter_shared_kv = shared_kv,
+            .adapter_reuse_stale = reuse_stale_active,
+            .cache_namespace = namespace,
+            .cache_variant = cache_variant,
             .priority = params.priority,
         };
+        // The literal's default overwrites the field, so record the pin after it.
+        slot.pinned_adapter = if (pinned_adapter) params.adapter_id else 0;
 
         // ForwardCtx points at fields owned by `slot` — must outlive the
         // Generator. The slot is heap-allocated so addresses are stable
@@ -422,7 +588,14 @@ pub const Slot = struct {
             .adapter_id = params.adapter_id,
             .glp = params.glp,
         };
-
+        // Mark only once every fallible step succeeded, and only when this slot can commit prefix-cache entries:
+        // a null cache or an ablation/GLP variant never reads or commits there, so marking would over-invalidate base.
+        const cache_commits = slot.cache_variant == 0 or slot.isAdapterRequest();
+        if (slot.prefix_cache != null and cache_commits and reuse_stale_active and real_adapter and !kv_neutral) lora.noteReuseStaleRequest(params.adapter_id);
+        if (slot.prefix_cache != null and cache_commits and shared_kv and real_adapter and !kv_neutral and !reuse_stale_active) {
+            lora.noteSharedKvRequest(params.adapter_id);
+        }
+        if (slot.adapter_shared_kv and slot.ctx.adapter_id != 0) logSharedKvOnce(slot.ctx.adapter_id);
         return slot;
     }
 
@@ -451,6 +624,7 @@ pub const Slot = struct {
         }
         if (self.vision_embeddings) |ve| _ = mlx.mlx_array_free(ve);
         if (self.mrope_pos) |mp| self.allocator.free(mp);
+        if (self.decision_final.ctx != null) _ = mlx.mlx_array_free(self.decision_final);
         self.allocator.free(self.prompt_ids);
         self.allocator.free(self.full_prompt);
         self.allocator.free(self.media);
@@ -465,6 +639,7 @@ pub const Slot = struct {
         for (self.prompt_logprobs_buf.items) |*lp| self.allocator.free(lp.top_logprobs);
         self.prompt_logprobs_buf.deinit(self.allocator);
         self.out_buf.deinit(self.allocator);
+        if (self.pinned_adapter != 0) lora.unpinRuntimeAdapter(self.pinned_adapter);
         self.allocator.destroy(self);
     }
 
@@ -742,6 +917,20 @@ pub const Slot = struct {
         }
     }
 
+    /// Whether this slot is a plain adapter request (an adapter id that is neither the base nor the explicit-base
+    /// sentinel) with no ablation or GLP variant. Only these may use the prefix cache while carrying a nonzero
+    /// `cache_variant`; an ablation/GLP variant never reads or commits K/V, whatever the base epoch is.
+    pub fn isAdapterRequest(self: *const Slot) bool {
+        const id = self.ctx.adapter_id;
+        return id != 0 and id != lora.FORCE_BASE_ID and self.ctx.ablation == null and !self.ctx.glp;
+    }
+
+    /// The prefix-cache namespace captured at admission: the adapter's mixed epoch, or the base epoch when the
+    /// request shares, borrows reuse-stale, is KV-neutral or names no adapter. Later epoch bumps never move it.
+    pub fn adapterNamespace(self: *const Slot) u64 {
+        return self.cache_namespace;
+    }
+
     /// Connection thread: signal cancellation. The inference thread will
     /// drop this slot at the next tick boundary.
     pub fn cancel(self: *Slot) void {
@@ -765,6 +954,7 @@ test "a slot reads and writes its model's prefix cache, or the one its request b
     lm.engine = null;
     lm.transformer = null;
     lm.prefix_cache = &of_model;
+    lm.config = null;
     var cfg: ModelConfig = .{};
     cfg.num_hidden_layers = 0;
     const params: SubmitParams = .{ .model = &lm, .prompt_ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 1 };
@@ -782,12 +972,163 @@ test "a slot reads and writes its model's prefix cache, or the one its request b
     try testing.expect(none.prefix_cache == null);
 }
 
+test "shared-KV log ring dedupes and evicts its oldest" {
+    const testing = std.testing;
+    var st: SharedKvLogState = .{};
+    try testing.expect(ringInsert(&st, 1));
+    try testing.expect(!ringInsert(&st, 1));
+    for (2..10) |id| try testing.expect(ringInsert(&st, id));
+    // Re-logging id 1 evicts id 2; id 10 evicts id 3; id 2 evicts id 4; id 9 stays retained.
+    try testing.expect(ringInsert(&st, 1));
+    try testing.expect(ringInsert(&st, 10));
+    try testing.expect(ringInsert(&st, 2));
+    try testing.expect(!ringInsert(&st, 9));
+}
+
+test "an adapter request keys its own cache namespace; prompt_logprobs still skips" {
+    const testing = std.testing;
+    const prev = env.override(.MLX_SERVE_ADAPTER_SHARED_KV, "0");
+    defer prev.restore();
+    var cache = prefix_cache_mod.HotPrefixCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    var lm: model_registry_mod.LoadedModel = .{
+        .allocator = testing.allocator,
+        .id = "test",
+        .path = "",
+        .bytes_on_disk = null,
+        .arch_hint = "",
+        .config = null,
+        .weights = null,
+        .transformer = null,
+        .tokenizer = null,
+        .chat_config = null,
+        .vision_encoder = null,
+        .drafter = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = &cache,
+        .refcount = std.atomic.Value(u32).init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .ready,
+        .error_name = null,
+    };
+    var cfg: ModelConfig = .{};
+    cfg.num_hidden_layers = 0;
+    const base: SubmitParams = .{ .model = &lm, .prompt_ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 1 };
+    const plain = try Slot.init(testing.allocator, testing.io, &cfg, base, .dense);
+    defer plain.deinit();
+    try testing.expect(!plain.skip_prefix_cache);
+    var adapter_params = base;
+    adapter_params.adapter_id = 7;
+    const adapter = try Slot.init(testing.allocator, testing.io, &cfg, adapter_params, .dense);
+    defer adapter.deinit();
+    try testing.expect(!adapter.skip_prefix_cache);
+    try testing.expectEqual(lora.mixAdapterEpoch(7, lora.adapterCacheEpoch(7)), adapter.adapterNamespace());
+    adapter_params.prompt_logprobs = true;
+    const both = try Slot.init(testing.allocator, testing.io, &cfg, adapter_params, .dense);
+    defer both.deinit();
+    try testing.expect(both.skip_prefix_cache);
+    // The arm is captured at init: flipping the env later does not change this slot.
+    const on = env.override(.MLX_SERVE_ADAPTER_SHARED_KV, "1");
+    defer on.restore();
+    try testing.expectEqual(lora.mixAdapterEpoch(7, lora.adapterCacheEpoch(7)), adapter.adapterNamespace());
+    // prompt_logprobs still isolates a slot built under the shared arm.
+    const both_on = try Slot.init(testing.allocator, testing.io, &cfg, adapter_params, .dense);
+    defer both_on.deinit();
+    try testing.expect(both_on.skip_prefix_cache);
+    try testing.expectEqual(lora.adapterCacheEpoch(0), both_on.adapterNamespace());
+}
+
+test "the opt-in shared-KV arm puts an adapter in the base namespace" {
+    const testing = std.testing;
+    const prev = env.override(.MLX_SERVE_ADAPTER_SHARED_KV, "1");
+    defer prev.restore();
+    var cache = prefix_cache_mod.HotPrefixCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    var lm: model_registry_mod.LoadedModel = .{
+        .allocator = testing.allocator,
+        .id = "test",
+        .path = "",
+        .bytes_on_disk = null,
+        .arch_hint = "",
+        .config = null,
+        .weights = null,
+        .transformer = null,
+        .tokenizer = null,
+        .chat_config = null,
+        .vision_encoder = null,
+        .drafter = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = &cache,
+        .refcount = std.atomic.Value(u32).init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .ready,
+        .error_name = null,
+    };
+    var cfg: ModelConfig = .{};
+    cfg.num_hidden_layers = 0;
+    const params: SubmitParams = .{ .model = &lm, .prompt_ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 1, .adapter_id = 7 };
+    const slot = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer slot.deinit();
+    try testing.expect(!slot.skip_prefix_cache);
+    try testing.expectEqual(lora.adapterCacheEpoch(0), slot.adapterNamespace());
+    // Captured at init: flipping the env off later does not change this slot.
+    const off = env.override(.MLX_SERVE_ADAPTER_SHARED_KV, "0");
+    defer off.restore();
+    try testing.expectEqual(lora.adapterCacheEpoch(0), slot.adapterNamespace());
+}
+
+test "reuse-stale: the adapter slot reads and commits the base namespace" {
+    const testing = std.testing;
+    const prev = env.override(.MLX_SERVE_ADAPTER_SHARED_KV, "0");
+    defer prev.restore();
+    var cache = prefix_cache_mod.HotPrefixCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    var lm: model_registry_mod.LoadedModel = .{
+        .allocator = testing.allocator,
+        .id = "test",
+        .path = "",
+        .bytes_on_disk = null,
+        .arch_hint = "",
+        .config = null,
+        .weights = null,
+        .transformer = null,
+        .tokenizer = null,
+        .chat_config = null,
+        .vision_encoder = null,
+        .drafter = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = &cache,
+        .refcount = std.atomic.Value(u32).init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .ready,
+        .error_name = null,
+    };
+    var cfg: ModelConfig = .{};
+    cfg.num_hidden_layers = 0;
+    var params: SubmitParams = .{ .model = &lm, .prompt_ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 1, .adapter_id = 7 };
+    const normal = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer normal.deinit();
+    try testing.expect(normal.adapterNamespace() != lora.adapterCacheEpoch(0));
+    params.kv_reuse_stale_request = true;
+    const stale = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer stale.deinit();
+    try testing.expect(stale.adapter_reuse_stale);
+    try testing.expectEqual(lora.adapterCacheEpoch(0), stale.adapterNamespace());
+}
+
 test "a +glp request keys its own prefix-cache variant and asks its forwards to steer; a plain one does neither" {
     const testing = std.testing;
     var lm: model_registry_mod.LoadedModel = undefined;
     lm.engine = null;
     lm.transformer = null;
     lm.prefix_cache = null;
+    lm.config = null;
     var cfg: ModelConfig = .{};
     cfg.num_hidden_layers = 0;
     var params: SubmitParams = .{ .model = &lm, .prompt_ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 1 };
@@ -798,4 +1139,408 @@ test "a +glp request keys its own prefix-cache variant and asks its forwards to 
     defer steered.deinit();
     try testing.expect(!plain.ctx.glp and plain.cache_variant == 0);
     try testing.expect(steered.ctx.glp and steered.cache_variant != 0);
+}
+
+test "ablation, adapter, GLP and the base sentinel key their variants apart or together as designed" {
+    const testing = std.testing;
+    var lm: model_registry_mod.LoadedModel = undefined;
+    lm.engine = null;
+    lm.transformer = null;
+    lm.prefix_cache = null;
+    lm.path = "";
+    // The stub reads no config: the slot's reuse-stale setting read must see null, not undefined memory.
+    lm.config = null;
+    var cfg: ModelConfig = .{};
+    cfg.num_hidden_layers = 0;
+    const dir = [_]f32{ 1, 0 };
+    var params: SubmitParams = .{ .model = &lm, .prompt_ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 1 };
+    const base = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer base.deinit();
+    params.ablation = .{ .direction = &dir, .strength = 0.5, .key = 7 };
+    const abl = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer abl.deinit();
+    params.ablation = null;
+    params.adapter_id = 7;
+    const ad = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer ad.deinit();
+    params.adapter_id = 8;
+    const ad8 = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer ad8.deinit();
+    params.adapter_id = 7;
+    params.ablation = .{ .direction = &dir, .strength = 0.5, .key = 7 };
+    const both = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer both.deinit();
+    params.ablation = .{ .direction = &dir, .strength = 0.7, .key = 8 };
+    const abl2 = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer abl2.deinit();
+    params.ablation = .{ .direction = &dir, .strength = 0.5, .key = 7 };
+    params.adapter_id = lora.FORCE_BASE_ID;
+    const forced = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer forced.deinit();
+    params.adapter_id = 0;
+    const zero_ad = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer zero_ad.deinit();
+    params.ablation = null;
+    params.adapter_id = 7;
+    params.glp = true;
+    const glp_ad = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer glp_ad.deinit();
+    params.adapter_id = 0;
+    params.ablation = .{ .direction = &dir, .strength = 0.5, .key = 7 };
+    const glp_abl = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer glp_abl.deinit();
+    params.adapter_id = 7;
+    const all3 = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer all3.deinit();
+    params.glp = false;
+    params.adapter_id = 7;
+    params.ablation = .{ .direction = &dir, .strength = 0.5, .key = 7 };
+    const again = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer again.deinit();
+    try testing.expectEqual(@as(u64, 0), base.cache_variant);
+    try testing.expect(abl.cache_variant != 0 and ad.cache_variant != 0 and both.cache_variant != 0);
+    try testing.expect(both.cache_variant != abl.cache_variant);
+    try testing.expect(both.cache_variant != ad.cache_variant);
+    try testing.expect(abl.cache_variant != ad.cache_variant);
+    try testing.expect(ad.cache_variant != ad8.cache_variant);
+    try testing.expect(abl.cache_variant != abl2.cache_variant);
+    try testing.expectEqual(abl.cache_variant, forced.cache_variant);
+    try testing.expectEqual(abl.cache_variant, zero_ad.cache_variant);
+    try testing.expect(glp_ad.cache_variant != ad.cache_variant);
+    try testing.expect(glp_abl.cache_variant != abl.cache_variant);
+    try testing.expect(glp_abl.cache_variant != glp_ad.cache_variant);
+    try testing.expect(all3.cache_variant != glp_ad.cache_variant);
+    try testing.expect(all3.cache_variant != both.cache_variant);
+    // The same request keys the same variant.
+    try testing.expectEqual(both.cache_variant, again.cache_variant);
+    // Shared-namespace requests use the base variant key: adapter identity excluded, ablation/GLP retained.
+    params.cache_shared = true;
+    params.glp = false;
+    params.adapter_id = 7;
+    params.ablation = null;
+    const shared_ad = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer shared_ad.deinit();
+    try testing.expectEqual(@as(u64, 0), shared_ad.cache_variant);
+    params.adapter_id = 0;
+    params.ablation = .{ .direction = &dir, .strength = 0.5, .key = 7 };
+    const shared_abl = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer shared_abl.deinit();
+    try testing.expectEqual(abl.cache_variant, shared_abl.cache_variant);
+    params.adapter_id = 7;
+    const shared_both = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer shared_both.deinit();
+    try testing.expectEqual(abl.cache_variant, shared_both.cache_variant);
+    try testing.expect(shared_both.cache_variant != both.cache_variant);
+}
+
+test "explicit base sentinel keys the base cache variant and skips launch-head defaults" {
+    const testing = std.testing;
+    var lm: model_registry_mod.LoadedModel = undefined;
+    lm.engine = null;
+    lm.transformer = null;
+    lm.prefix_cache = null;
+    lm.path = "";
+    // The stub reads no config: the slot's reuse-stale setting read must see null, not undefined memory.
+    lm.config = null;
+    var cfg: ModelConfig = .{};
+    cfg.num_hidden_layers = 0;
+    const params: SubmitParams = .{ .model = &lm, .prompt_ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 1, .adapter_id = lora.FORCE_BASE_ID };
+    const slot = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer slot.deinit();
+    try testing.expectEqual(lora.FORCE_BASE_ID, slot.ctx.adapter_id);
+    try testing.expectEqual(@as(u64, 0), slot.cache_variant);
+}
+
+test "isAdapterRequest: an ablation or GLP variant is never an adapter request" {
+    const testing = std.testing;
+    var slot: Slot = undefined;
+    var moe_seq: usize = 0;
+    slot.ctx = .{ .cache = &slot.cache, .moe_seq_offset = &moe_seq, .ssm_entries = &.{}, .capture_hidden = null, .vision_embeddings = null };
+    slot.ctx.adapter_id = 7;
+    try testing.expect(slot.isAdapterRequest());
+    slot.ctx.adapter_id = 0;
+    try testing.expect(!slot.isAdapterRequest());
+    slot.ctx.adapter_id = lora.FORCE_BASE_ID;
+    try testing.expect(!slot.isAdapterRequest());
+    slot.ctx.adapter_id = 7;
+    const dir = [_]f32{ 1, 0 };
+    slot.ctx.ablation = .{ .direction = &dir, .strength = 0.5, .key = 7 };
+    try testing.expect(!slot.isAdapterRequest());
+    slot.ctx.ablation = null;
+    slot.ctx.glp = true;
+    try testing.expect(!slot.isAdapterRequest());
+}
+
+test "reuse-stale: a model-scoped setting rebuilds on a hybrid model; a header is refused by name" {
+    const testing = std.testing;
+    var cache = prefix_cache_mod.HotPrefixCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    var cfg: ModelConfig = .{};
+    cfg.num_hidden_layers = 0;
+    cfg.full_attention_interval = 4; // needsSsmEntries -> hybrid slots
+    cfg.kv_reuse_stale_override = true;
+    var lm: model_registry_mod.LoadedModel = .{
+        .allocator = testing.allocator,
+        .id = "test",
+        .path = "",
+        .bytes_on_disk = null,
+        .arch_hint = "",
+        .config = &cfg,
+        .weights = null,
+        .transformer = null,
+        .tokenizer = null,
+        .chat_config = null,
+        .vision_encoder = null,
+        .drafter = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = &cache,
+        .refcount = std.atomic.Value(u32).init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .ready,
+        .error_name = null,
+    };
+    var params: SubmitParams = .{ .model = &lm, .prompt_ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 1, .adapter_id = 7 };
+    const fallback = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer fallback.deinit();
+    try testing.expect(!fallback.adapter_reuse_stale);
+    params.kv_reuse_stale_request = true;
+    try testing.expectError(error.KvReuseStaleHybrid, Slot.init(testing.allocator, testing.io, &cfg, params, .dense));
+    // The hybrid refusal applies to an explicit request policy even with no adapter selected.
+    var base = params;
+    base.adapter_id = 0;
+    base.kv_reuse_stale_request = null;
+    const base_fallback = try Slot.init(testing.allocator, testing.io, &cfg, base, .dense);
+    defer base_fallback.deinit();
+    try testing.expect(!base_fallback.adapter_reuse_stale);
+    base.kv_reuse_stale_request = true;
+    try testing.expectError(error.KvReuseStaleHybrid, Slot.init(testing.allocator, testing.io, &cfg, base, .dense));
+}
+
+test "slot: a request adapter keeps MTP armed" {
+    const testing = std.testing;
+    var lm: model_registry_mod.LoadedModel = undefined;
+    lm.engine = null;
+    lm.transformer = null;
+    lm.prefix_cache = null;
+    lm.config = null;
+    lm.path = "";
+    var cfg: ModelConfig = .{};
+    cfg.num_hidden_layers = 0;
+    const params: SubmitParams = .{ .model = &lm, .prompt_ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 1, .adapter_id = 7, .enable_mtp = true };
+    const slot = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer slot.deinit();
+    try testing.expect(slot.enable_mtp);
+}
+
+test "slot: request cache policy beats env and model defaults, and the namespace epoch is frozen at admission" {
+    const testing = std.testing;
+    var cache = prefix_cache_mod.HotPrefixCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    var cfg: ModelConfig = .{};
+    cfg.num_hidden_layers = 0;
+    var lm: model_registry_mod.LoadedModel = undefined;
+    lm.engine = null;
+    lm.transformer = null;
+    lm.prefix_cache = &cache;
+    lm.config = &cfg;
+    lm.path = "";
+    const shared_on = env.override(.MLX_SERVE_ADAPTER_SHARED_KV, "1");
+    defer shared_on.restore();
+    var params: SubmitParams = .{ .model = &lm, .prompt_ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 1, .adapter_id = 7 };
+    params.cache_shared = false;
+    const isolated = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer isolated.deinit();
+    try testing.expect(!isolated.adapter_shared_kv);
+    try testing.expectEqual(lora.mixAdapterEpoch(7, lora.adapterCacheEpoch(7)), isolated.adapterNamespace());
+    try testing.expect(isolated.cache_variant != 0);
+    const base_first = lora.adapterCacheEpoch(0);
+    params.cache_shared = true;
+    const shared = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer shared.deinit();
+    try testing.expect(shared.adapter_shared_kv);
+    try testing.expectEqual(base_first, shared.adapterNamespace());
+    try testing.expectEqual(@as(u64, 0), shared.cache_variant);
+    lora.evictAdapterEpoch(7);
+    try testing.expectEqual(base_first + 1, lora.adapterCacheEpoch(0));
+    // The in-flight slot still writes under the epoch it admitted with.
+    try testing.expectEqual(base_first, shared.adapterNamespace());
+    cfg.kv_reuse_stale_override = true;
+    params.cache_shared = false;
+    params.kv_reuse_stale_request = false;
+    const opted_out = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer opted_out.deinit();
+    try testing.expect(!opted_out.adapter_reuse_stale);
+    params.kv_reuse_stale_request = null;
+    const defaulted = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer defaulted.deinit();
+    try testing.expect(defaulted.adapter_reuse_stale);
+}
+
+
+
+
+test "slot: no prefix cache means no shared/reuse mark" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(testing.io, &dir_buf)];
+    const weights = try std.fmt.allocPrint(testing.allocator, "{s}/attn.safetensors", .{dir});
+    defer testing.allocator.free(weights);
+    const tensor = [_]lora.TestTensor{.{ .key = "q_proj.lora_A.weight", .vals = &.{ 1, 2 }, .shape = &.{ 1, 2 } }};
+    try lora.writeTestAdapter(testing.allocator, weights, &tensor);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "adapter_config.json", .data = "{\"peft_type\":\"LORA\",\"r\":4,\"lora_alpha\":8,\"target_modules\":[\"q_proj\"]}" });
+    const id = try lora.registerRuntimeAdapter(weights, null, 0, weights);
+    defer lora.releaseRuntimeRegistration(id);
+    var cfg: ModelConfig = .{};
+    cfg.num_hidden_layers = 0;
+    var lm: model_registry_mod.LoadedModel = undefined;
+    lm.engine = null;
+    lm.transformer = null;
+    lm.prefix_cache = null;
+    lm.config = &cfg;
+    lm.path = "";
+    var params: SubmitParams = .{ .model = &lm, .prompt_ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 1, .adapter_id = id, .cache_shared = true };
+    params.kv_reuse_stale_request = false;
+    const base = lora.adapterCacheEpoch(0);
+    const slot = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer slot.deinit();
+    lora.evictAdapterEpoch(id);
+    try testing.expectEqual(base, lora.adapterCacheEpoch(0));
+}
+
+
+test "slot: captured base epoch survives a later base bump" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(testing.io, &dir_buf)];
+    const weights = try std.fmt.allocPrint(testing.allocator, "{s}/attn.safetensors", .{dir});
+    defer testing.allocator.free(weights);
+    const tensor = [_]lora.TestTensor{.{ .key = "q_proj.lora_A.weight", .vals = &.{ 1, 2 }, .shape = &.{ 1, 2 } }};
+    try lora.writeTestAdapter(testing.allocator, weights, &tensor);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "adapter_config.json", .data = "{\"peft_type\":\"LORA\",\"r\":4,\"lora_alpha\":8,\"target_modules\":[\"q_proj\"]}" });
+    const id = try lora.registerRuntimeAdapter(weights, null, 0, weights);
+    defer lora.releaseRuntimeRegistration(id);
+    var cache = prefix_cache_mod.HotPrefixCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    var cfg: ModelConfig = .{};
+    cfg.num_hidden_layers = 0;
+    var lm: model_registry_mod.LoadedModel = undefined;
+    lm.engine = null;
+    lm.transformer = null;
+    lm.prefix_cache = &cache;
+    lm.config = &cfg;
+    lm.path = "";
+    const captured = lora.adapterCacheEpoch(0);
+    const params: SubmitParams = .{ .model = &lm, .prompt_ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 1, .adapter_id = id, .cache_shared = true, .adapter_base_epoch = captured };
+    const slot = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer slot.deinit();
+    lora.bumpSharedAdapterEpoch();
+    try testing.expectEqual(captured, slot.adapterNamespace());
+    lora.evictAdapterEpoch(id);
+}
+test "slot: shared+ablation request does not mark the base namespace" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(testing.io, &dir_buf)];
+    const weights = try std.fmt.allocPrint(testing.allocator, "{s}/attn.safetensors", .{dir});
+    defer testing.allocator.free(weights);
+    const tensor = [_]lora.TestTensor{.{ .key = "q_proj.lora_A.weight", .vals = &.{ 1, 2 }, .shape = &.{ 1, 2 } }};
+    try lora.writeTestAdapter(testing.allocator, weights, &tensor);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "adapter_config.json", .data = "{\"peft_type\":\"LORA\",\"r\":4,\"lora_alpha\":8,\"target_modules\":[\"q_proj\"]}" });
+    const id = try lora.registerRuntimeAdapter(weights, null, 0, weights);
+    defer lora.releaseRuntimeRegistration(id);
+    var cache = prefix_cache_mod.HotPrefixCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    var cfg: ModelConfig = .{};
+    cfg.num_hidden_layers = 0;
+    var lm: model_registry_mod.LoadedModel = undefined;
+    lm.engine = null;
+    lm.transformer = null;
+    lm.prefix_cache = &cache;
+    lm.config = &cfg;
+    lm.path = "";
+    const dir_f = [_]f32{ 1, 0, 0, 0 };
+    const params: SubmitParams = .{ .model = &lm, .prompt_ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 1, .adapter_id = id, .cache_shared = true, .ablation = .{ .direction = &dir_f, .strength = 0.5, .key = 7 } };
+    const base = lora.adapterCacheEpoch(0);
+    const slot = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer slot.deinit();
+    lora.evictAdapterEpoch(id);
+    try testing.expectEqual(base, lora.adapterCacheEpoch(0));
+}
+test "slot: shared-namespace mark applies with prompt_logprobs/glp active" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(testing.io, &dir_buf)];
+    const weights = try std.fmt.allocPrint(testing.allocator, "{s}/attn.safetensors", .{dir});
+    defer testing.allocator.free(weights);
+    const tensor = [_]lora.TestTensor{.{ .key = "q_proj.lora_A.weight", .vals = &.{ 1, 2 }, .shape = &.{ 1, 2 } }};
+    try lora.writeTestAdapter(testing.allocator, weights, &tensor);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "adapter_config.json", .data = "{\"peft_type\":\"LORA\",\"r\":4,\"lora_alpha\":8,\"target_modules\":[\"q_proj\"]}" });
+    const id = try lora.registerRuntimeAdapter(weights, null, 0, weights);
+    defer lora.releaseRuntimeRegistration(id);
+    var cache = prefix_cache_mod.HotPrefixCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    var cfg: ModelConfig = .{};
+    cfg.num_hidden_layers = 0;
+    var lm: model_registry_mod.LoadedModel = undefined;
+    lm.engine = null;
+    lm.transformer = null;
+    lm.prefix_cache = &cache;
+    lm.config = &cfg;
+    lm.path = "";
+    var params: SubmitParams = .{ .model = &lm, .prompt_ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 1, .adapter_id = id, .cache_shared = true };
+    params.prompt_logprobs = true;
+    const base = lora.adapterCacheEpoch(0);
+    const slot = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer slot.deinit();
+    lora.evictAdapterEpoch(id);
+    try testing.expectEqual(base + 1, lora.adapterCacheEpoch(0));
+}
+
+test "slot: KV-neutral adapter stays on base namespace/variant and never bumps the base epoch" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(testing.io, &dir_buf)];
+    const weights = try std.fmt.allocPrint(testing.allocator, "{s}/lm_head.safetensors", .{dir});
+    defer testing.allocator.free(weights);
+    const head = [_]lora.TestTensor{.{ .key = "lm_head.lora_A.weight", .vals = &.{ 1, 2 }, .shape = &.{ 1, 2 } }};
+    try lora.writeTestAdapter(testing.allocator, weights, &head);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "adapter_config.json", .data = "{\"peft_type\":\"LORA\",\"r\":4,\"lora_alpha\":8,\"target_modules\":[\"lm_head\"]}" });
+    const id = try lora.registerRuntimeAdapter(weights, null, 0, weights);
+    defer lora.releaseRuntimeRegistration(id);
+    var cache = prefix_cache_mod.HotPrefixCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    var cfg: ModelConfig = .{};
+    cfg.num_hidden_layers = 0;
+    var lm: model_registry_mod.LoadedModel = undefined;
+    lm.engine = null;
+    lm.transformer = null;
+    lm.prefix_cache = &cache;
+    lm.config = &cfg;
+    lm.path = "";
+    const base_first = lora.adapterCacheEpoch(0);
+    var params: SubmitParams = .{ .model = &lm, .prompt_ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 1, .adapter_id = id };
+    const isolated = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer isolated.deinit();
+    try testing.expect(!isolated.adapter_shared_kv);
+    try testing.expectEqual(base_first, isolated.adapterNamespace());
+    try testing.expectEqual(@as(u64, 0), isolated.cache_variant);
+    params.kv_reuse_stale_request = true;
+    const reused = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer reused.deinit();
+    try testing.expect(reused.adapter_reuse_stale);
+    try testing.expectEqual(base_first, reused.adapterNamespace());
+    lora.evictAdapterEpoch(id);
+    try testing.expectEqual(base_first, lora.adapterCacheEpoch(0));
 }

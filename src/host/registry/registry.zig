@@ -44,6 +44,64 @@ pub inline fn generations() *Generations {
     return generations_shared.get();
 }
 
+/// Whether a loaded model's plugin declares the text-trunk decision seam (`Caps.decision_trunk`).
+pub fn decisionTrunkCapable(lm: *const LoadedModel) bool {
+    const cfg = lm.config orelse return false;
+    const b = cfg.plugin orelse return false;
+    return b.parsed.caps.decision_trunk;
+}
+
+/// Joint-head cache slots (one per decision model kept warm); `media_jobs/http.zig` sizes its cache to this.
+pub const HEAD_CACHE_SLOTS = 2;
+
+/// The joint head's pack dir: the model's own dir (a pack may ship the head beside its weights). A head
+/// selected by request or launch comes from `router.resolveDecisionHead` instead.
+pub fn decisionHeadDir(a: std.mem.Allocator, lm: *const LoadedModel) ![]u8 {
+    return try a.dupe(u8, lm.path);
+}
+
+/// The joint head's file bytes (config + weights): a cold load's reserve, read without MLX.
+pub fn decisionHeadBytesAt(dir: []const u8) u64 {
+    const a = std.heap.c_allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var total: u64 = 0;
+    for ([_][]const u8{ "joint_head_config.json", "joint_head.safetensors" }) |name| {
+        const path = std.fmt.allocPrint(a, "{s}/{s}", .{ dir, name }) catch continue;
+        defer a.free(path);
+        if (std.Io.Dir.cwd().statFile(io, path, .{})) |st| total +|= st.size else |_| {}
+    }
+    return total;
+}
+
+/// The model-level joint head's file bytes (config + weights): a cold load's reserve.
+pub fn decisionHeadBytes(lm: *const LoadedModel) u64 {
+    const a = std.heap.c_allocator;
+    const dir = decisionHeadDir(a, lm) catch return 0;
+    defer a.free(dir);
+    return decisionHeadBytesAt(dir);
+}
+
+/// The cached decision joint heads' owning models, resident bytes and scoring width, so engine live-byte
+/// queries bill them and the host sizes a decision peak without reading the cache itself.
+pub const HeadResident = struct {
+    models: [HEAD_CACHE_SLOTS]std.atomic.Value(usize) = @splat(.init(0)),
+    bytes: [HEAD_CACHE_SLOTS]std.atomic.Value(u64) = @splat(.init(0)),
+    widths: [HEAD_CACHE_SLOTS]std.atomic.Value(u64) = @splat(.init(0)),
+    /// 0 = joint_schema, 1 = lm_prior; `heads` is 0 for lm_prior.
+    formats: [HEAD_CACHE_SLOTS]std.atomic.Value(u8) = @splat(.init(0)),
+    heads: [HEAD_CACHE_SLOTS]std.atomic.Value(u64) = @splat(.init(0)),
+    routing_layers: [HEAD_CACHE_SLOTS]std.atomic.Value(u64) = @splat(.init(0)),
+    layers: [HEAD_CACHE_SLOTS]std.atomic.Value(u64) = @splat(.init(0)),
+    generations: [HEAD_CACHE_SLOTS]std.atomic.Value(u64) = @splat(.init(0)),
+    /// The head directory's hash: a model can keep a model-level head and an adapter head warm at once,
+    /// so residency and the peak bill must name the selected head, not just the model.
+    dir_hash: [HEAD_CACHE_SLOTS]std.atomic.Value(u64) = @splat(.init(0)),
+    /// The head files' (mtime, size) stamp: an in-place config edit must invalidate the warm bill.
+    stamp_key: [HEAD_CACHE_SLOTS]std.atomic.Value(u64) = @splat(.init(0)),
+    cleanup: ?*const fn (*const LoadedModel) callconv(.c) void = null,
+};
+pub const head_resident_shared = @import("../../sdk/util/shared.zig").Shared(HeadResident, "decision_head_resident", .{}, @This());
+
 /// How long after an unload its memory may still be reaching the OS.
 pub const UNLOAD_SETTLE_MS: i64 = 10_000;
 
@@ -172,6 +230,9 @@ pub const LoadedModel = struct {
     /// once, by the first ablated request. `config_digest_state` 0 = not taken, 1 = being taken, 2 = ready.
     config_digest: [64]u8 = undefined,
     config_digest_state: std.atomic.Value(u8) = .init(0),
+    /// Effective config digest (raw config + overrides), taken once per load for `/v1/models`, `/props` and pin checks.
+    effective_config_digest: [64]u8 = undefined,
+    effective_config_digest_state: std.atomic.Value(u8) = .init(0),
     /// This load's `cache/pack_identity.zig` job, started when the load completes (`doLoadOnInferenceThread`).
     pack_identity: ?*@import("../../engines/mlx/cache/pack_identity.zig").Job = null,
     /// Approximate weight bytes on disk (sum of *.safetensors). Used for
@@ -301,6 +362,8 @@ pub const LoadedModel = struct {
     /// MLX bytes the load added, measured at ready: above `bytes_resident` when the model fills its own cache
     /// at load (a plugin's streamed-expert cache), so eviction credits what unloading frees.
     bytes_live: u64 = 0,
+    /// Incremented on every successful load; keys decision-head caches against reload address reuse.
+    load_generation: u64 = 0,
     /// Estimated bytes reserved against `ModelRegistry.reserved_bytes` while
     /// this entry is mid-load (`.loading`). Lets concurrent loaders see this
     /// pending allocation in the budget gate so two loads can't both pass and
@@ -486,7 +549,6 @@ pub const LoadedModel = struct {
             self.config = null;
         }
     }
-
 };
 
 /// Snapshot of a single entry, returned by `ModelRegistry.snapshot` for
@@ -1155,6 +1217,8 @@ pub const ModelRegistry = struct {
         self.releaseReservationLocked(entry); // pending estimate → actual residency
         entry.bytes_resident = bytes_resident;
         generations().last_unload.consume(bytes_resident);
+        // A reload may reuse a freed entry's address: the generation keys decision-head caches against it.
+        entry.load_generation +%= 1;
         entry.state = .ready;
         entry.error_name = null;
         self.lru_clock += 1;
@@ -1220,12 +1284,15 @@ pub const ModelRegistry = struct {
     /// satisfied and must roll back). Caller holds `mutex`.
     pub fn unmarkEvictingLocked(self: *ModelRegistry, entry: *LoadedModel) void {
         std.debug.assert(entry.state == .evicting);
+        // A reload may reuse a freed entry's address: the generation keys decision-head caches against it.
+        entry.load_generation +%= 1;
         entry.state = .ready;
         self.stateChanged();
     }
 
-    /// `live_bytes` is what the allocator holds right now (weights + KV + caches + wired
-    /// tables): the billed weights alone under-count a busy model, so the larger one gates.
+    /// `live_bytes` is what the allocator holds right now (weights + KV + caches + wired tables): the billed
+    /// weights alone under-count a busy model, so the larger one gates. It EXCLUDES the two terms the registry
+    /// adds beside it: the plugin's load-time cache (`bytes_live`) and the hot prefix cache (`hot_cache_bytes`).
     /// Select LRU victims to evict so that, once `entry` (already `.loading`,
     /// with its estimate reserved) becomes resident, both caps hold. Marks each
     /// chosen victim `.evicting` and writes it into `out`; returns the count,
@@ -1337,13 +1404,23 @@ pub const ModelRegistry = struct {
         var bytes: u64 = 0;
         var it = self.entries.valueIterator();
         while (it.next()) |e| {
-            if (e.*.state == .ready) bytes += if (e.*.bytes_live != 0) e.*.bytes_live else e.*.bytes_resident;
+            if (e.*.state == .ready) bytes += (if (e.*.bytes_live != 0) e.*.bytes_live else e.*.bytes_resident) +| mlx_engine.api().live_bytes(e.*) +| headResidentBytes(e.*);
         }
         return bytes;
     }
 
     fn liveBytesFreed(v: *const LoadedModel) u64 {
-        return @max(v.bytes_resident, v.bytes_live) +| mlx_engine.api().hot_cache_bytes(v);
+        return @max(v.bytes_resident, v.bytes_live) +| mlx_engine.api().hot_cache_bytes(v) +| mlx_engine.api().live_bytes(v) +| headResidentBytes(v);
+    }
+
+    /// The joint head this model holds resident: billed here, not through `ModelTable.live_bytes`.
+    fn headResidentBytes(v: *const LoadedModel) u64 {
+        const hr = head_resident_shared.get();
+        var total: u64 = 0;
+        for (hr.models, hr.bytes, hr.generations) |m, b, g| {
+            if (m.load(.acquire) == @intFromPtr(v) and g.load(.acquire) == v.load_generation) total +|= b.load(.acquire);
+        }
+        return total;
     }
 
     /// Idle models a load needing `need` bytes of RAM unloads with `room` free, oldest first: as few
@@ -2861,4 +2938,24 @@ test "model queue: a default promoted during lock contention is visible to looku
     const held = try reg.ensureLoaded("mlx-serve");
     defer reg.release(held);
     try testing.expectEqual(new, held);
+}
+
+test "registry: a resident joint head is billed with the model's live bytes" {
+    const hr = head_resident_shared.get();
+    var entry: LoadedModel = undefined;
+    entry.bytes_resident = 0;
+    entry.bytes_live = 0;
+    entry.transformer = null;
+    entry.prefix_cache = null;
+    entry.load_generation = 0;
+    // The billing helpers read these too: null them, never leave them undefined.
+    entry.config = null;
+    entry.weights = null;
+    hr.models[0].store(@intFromPtr(&entry), .release);
+    hr.bytes[0].store(1234, .release);
+    defer {
+        hr.models[0].store(0, .release);
+        hr.bytes[0].store(0, .release);
+    }
+    try testing.expectEqual(@as(u64, 1234), ModelRegistry.liveBytesFreed(&entry));
 }

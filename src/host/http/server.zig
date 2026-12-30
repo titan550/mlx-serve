@@ -72,9 +72,6 @@ pub var g_api_key_strict: bool = false;
 /// `--strict-model-ids`: a `model` that names nothing registered is a 404 instead of the default model's answer.
 pub var g_strict_model_ids: bool = false;
 
-/// `--ablation-profiles` + `--ablation-key-file` (`api/ablation.zig`), set once before serving; null = off.
-pub var g_ablation: ?@import("../api/ablation.zig").Set = null;
-
 /// `--cache-transfer` / `--cache-transfer-key-file` (`http/auth.zig`), set once before serving; disabled by default.
 pub var g_cache_transfer: @import("auth.zig").CacheTransferConfig = .disabled;
 
@@ -656,7 +653,7 @@ pub fn serve(
     log.info("  POST /v1/chat/completions\n", .{});
     log.info("  POST /v1/completions\n", .{});
     log.info("  POST /v1/embeddings\n", .{});
-    log.info("  POST /v1/decisions, /v1/systemone (Laya, Kev, D1, Clef)\n", .{});
+    log.info("  POST /v1/decisions, /v1/systemone (typed decisions)\n", .{});
     log.info("  POST /v1/messages (Anthropic)\n", .{});
     log.info("  POST /v1/responses (OpenAI Responses)\n", .{});
     log.info("  POST /v1/responses/compact\n", .{});

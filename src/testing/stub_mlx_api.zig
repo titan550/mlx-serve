@@ -161,9 +161,29 @@ pub const api: host_mlx.Api = .{
             unreached();
         }
     }.call,
+    .live_bytes = struct {
+        fn call(_: *const LoadedModel) u64 {
+            return 0;
+        }
+    }.call,
+    .decision_adapter_head = struct {
+        fn call(_: *const LoadedModel, _: u64, _: *host_mlx.DecisionAdapterHead) host_mlx.Err {
+            return null;
+        }
+    }.call,
     .run_generation = struct {
         fn call(_: *Scheduler, _: *requests.GenRequest) host_mlx.Err {
             unreached();
+        }
+    }.call,
+    .run_decision_prefills = struct {
+        fn call(_: *Scheduler, _: []const host_mlx.DecisionPrompt, _: *const ModelConfig, _: *LoadedModel) host_mlx.Err {
+            unreached();
+        }
+    }.call,
+    .decision_target = struct {
+        fn call(_: *const LoadedModel) ?host_mlx.DecisionTarget {
+            return null;
         }
     }.call,
     .compute_embeddings = struct {

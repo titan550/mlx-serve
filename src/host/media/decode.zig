@@ -501,9 +501,9 @@ test "decodeRgbOwned reads a GIF's first frame and a BMP, the formats the Anthro
     try std.testing.expect(decodeRgbOwned(std.testing.allocator, "II*\x00not a tiff we read", true) == null);
 }
 
-test "clef: transparent image RGB follows the checkpoint processor" {
+test "decode: transparent image RGB composites onto white" {
     const a = std.testing.allocator;
-    const bytes = try @import("../../plugins/clef/http_test.zig").readFile(std.testing.io, "tests/fixtures/robot.png");
+    const bytes = try @import("../../sdk/testing/fixture.zig").readFile(std.testing.io, "tests/fixtures/robot.png");
     defer a.free(bytes);
     const composited = decodeRgbOwned(a, bytes, true) orelse return error.BadImage;
     defer composited.deinit(a);
@@ -516,7 +516,7 @@ test "clef: transparent image RGB follows the checkpoint processor" {
 // Bar: a PNG and a WebP with transparency composite onto white alike, and both keep their RGBA; an opaque image none.
 test "decode: transparency composites onto white from a PNG and a WebP alike, and the RGBA is kept" {
     const a = std.testing.allocator;
-    const readFile = @import("../../plugins/clef/http_test.zig").readFile;
+    const readFile = @import("../../sdk/testing/fixture.zig").readFile;
     const png = try readFile(std.testing.io, "tests/fixtures/robot.png");
     defer a.free(png);
     const p = decodeRgbOwned(a, png, true) orelse return error.BadImage;
@@ -541,7 +541,7 @@ test "decode: transparency composites onto white from a PNG and a WebP alike, an
 // Bar: an in-tree plugin's image (`.plugin_rgb`) carries its RGBA behind its RGB in the one `pixels` buffer.
 test "decode: a plugin's transparent image carries its RGBA behind its RGB, an opaque one RGB only" {
     const a = std.testing.allocator;
-    const readFile = @import("../../plugins/clef/http_test.zig").readFile;
+    const readFile = @import("../../sdk/testing/fixture.zig").readFile;
     const png = try readFile(std.testing.io, "tests/fixtures/robot.png");
     defer a.free(png);
     const img = decodeImageToPixels(a, png, .{ .mode = .plugin_rgb }) orelse return error.BadImage;

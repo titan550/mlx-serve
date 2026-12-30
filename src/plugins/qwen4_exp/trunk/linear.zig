@@ -10,9 +10,11 @@ const log = @import("../../../sdk/util/log.zig");
 const fp8_rows = @import("../../../sdk/quant/fp8_rows.zig");
 const mlx_gguf = @import("../../../sdk/quant/gguf/root.zig");
 const decode_attn_quant = @import("../../../sdk/blocks/attention/decode_attn_quant.zig");
-const verify_projection = @import("../../../sdk/blocks/linear/verify_projection.zig");
 const lora = @import("../../../sdk/weights/lora.zig");
-const Trunk = @import("../trunk.zig").Trunk;
+const verify_projection = @import("../../../sdk/blocks/linear/verify_projection.zig");
+const trunk_mod = @import("../trunk.zig");
+const Trunk = trunk_mod.Trunk;
+const MoeMlpWeights = @import("../../../sdk/blocks/moe/weights.zig").MoeMlpWeights;
 const ForwardCtx = @import("../../../engines/mlx/forward_ctx.zig").ForwardCtx;
 const DenseMlpWeights = @import("../../../sdk/blocks/mlp/dense.zig").DenseMlpWeights;
 const MAX_BATCH_ROWS = @import("../../../engines/mlx/batched/layered.zig").MAX_BATCH_ROWS;
@@ -49,7 +51,7 @@ pub inline fn qmatmul(self: *const Trunk, x: mlx.mlx_array, w: mlx.mlx_array, sc
 }
 
 /// The logits projection: a dense bf16 head is `[vocab, hidden]`, projected through a transposed view.
-pub inline fn lmHeadProject(self: *const Trunk, x: mlx.mlx_array) !mlx.mlx_array {
+pub inline fn lmHeadProject(self: *Trunk, x: mlx.mlx_array) !mlx.mlx_array {
     const y = if (self.outsideLinear(self.lm_head_w)) |ext|
         try ext.matmul(x, self.s)
     else if (self.lm_head_s.ctx == null) blk: {
@@ -59,9 +61,15 @@ pub inline fn lmHeadProject(self: *const Trunk, x: mlx.mlx_array) !mlx.mlx_array
         try mlx.check(mlx.mlx_matmul(&result, x, wt, self.s));
         break :blk result;
     } else try self.qmatmul(x, self.lm_head_w, self.lm_head_s, self.lm_head_b);
+    if (self.row_adapter_ids.len > 0) return self.addRowHeadDelta(y, x);
     if (self.lm_head_lora.at.ctx == null) return y;
     defer _ = mlx.mlx_array_free(y);
     return lora.addTo(y, x, &.{self.lm_head_lora}, self.s);
+}
+
+/// Each row's own `lm_head` delta, grouped by adapter id (the head projection's per-row path).
+pub fn addRowHeadDelta(self: *Trunk, y: mlx.mlx_array, x: mlx.mlx_array) !mlx.mlx_array {
+    return addRowDeltasImpl(self, y, x, 0, "", true);
 }
 
 /// Per-weight (bits, group_size, mode), cached by the scales array; `in_dim` pins an override's geometry.
@@ -129,13 +137,197 @@ pub fn rowGroupServes(self: *const Trunk, rows: c_int) bool {
 }
 
 /// Attention projection with the decode-only requant (`batch == 1 and !is_prefill`: serial decode and verify).
-pub inline fn attnProj(self: *Trunk, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, decode_shape: bool, layer: u32) !mlx.mlx_array {
+pub inline fn attnProj(self: *Trunk, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, decode_shape: bool, layer: u32, ref: ?*const lora.Ref, comptime field: []const u8) !mlx.mlx_array {
+    var y: mlx.mlx_array = undefined;
     if (decode_shape and sc.ctx == null and decode_attn_quant.decodeAttnQuantEnabled()) {
         if (self.attnDqFor(w, layer) catch null) |dq| {
-            return qmatmulBits(x, dq.w, dq.s, dq.b, dq.bits, dq.group_size, dq.mode, self.s);
+            y = try qmatmulBits(x, dq.w, dq.s, dq.b, dq.bits, dq.group_size, dq.mode, self.s);
+        } else {
+            y = try self.qmatmul(x, w, sc, bi);
         }
+    } else {
+        y = try self.qmatmul(x, w, sc, bi);
     }
-    return self.qmatmul(x, w, sc, bi);
+    // A batched group may mix adapters: a folded set's rows read its merged triple, the rest the base plus their ref.
+    if (self.row_adapter_ids.len > 1) {
+        // The whole-batch projection feeds the per-row path; it frees `y`.
+        const out = try self.attnProjRows(x, y, decode_shape, layer, field);
+        _ = mlx.mlx_array_free(y);
+        return out;
+    }
+    if (self.row_adapter_ids.len > 0) return self.addRowDeltas(y, x, layer, field);
+    if (ref) |r| {
+        errdefer _ = mlx.mlx_array_free(y);
+        const out = try lora.addTo(y, x, &.{r.*}, self.s);
+        _ = mlx.mlx_array_free(y);
+        return out;
+    }
+    return y;
+}
+
+/// The active adapter's merged projection for `field` (`q`, `k`, `v`, `o`) when `MLX_SERVE_ADAPTER_FOLD` merged it,
+/// null when unfolded or the adapter names none.
+pub inline fn foldedFor(self: *const Trunk, layer: u32, comptime field: []const u8) ?*const trunk_mod.QuantTriple {
+    const ad = self.active_adapter orelse return null;
+    const folded = ad.folded orelse return null;
+    if (layer >= folded.len) return null;
+    return if (@field(folded[layer], field)) |*t| t else null;
+}
+
+/// A batched projection whose rows carry different adapters: each run reads its own set's folded triple (a folded
+/// adapter) or the base triple plus its ref, and the runs concatenate back.
+pub fn attnProjRows(self: *Trunk, x: mlx.mlx_array, y: mlx.mlx_array, decode_shape: bool, layer: u32, comptime field: []const u8) !mlx.mlx_array {
+    _ = decode_shape;
+    const ids = self.row_adapter_ids;
+    const xshape = mlx.getShape(x);
+    const rows: c_int = @intCast(ids.len);
+    const in_dim: c_int = xshape[xshape.len - 1];
+    var x2 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x2);
+    try mlx.check(mlx.mlx_reshape(&x2, x, &[_]c_int{ rows, in_dim }, 2, self.s));
+    // The base projection is the whole-batch `y`: a base group slices its rows instead of projecting again.
+    const oshape = mlx.getShape(y);
+    const out_dim: c_int = oshape[oshape.len - 1];
+    var y2 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(y2);
+    try mlx.check(mlx.mlx_reshape(&y2, y, &[_]c_int{ rows, out_dim }, 2, self.s));
+    comptime std.debug.assert(MAX_BATCH_ROWS <= 64);
+    var parts: [64]mlx.mlx_array = undefined;
+    var n: usize = 0;
+    defer for (parts[0..n]) |p| {
+        self.row_delta_parts.append(self.allocator, p) catch {
+            _ = mlx.mlx_array_free(p);
+        };
+    };
+    var i: usize = 0;
+    while (i < ids.len) {
+        var j = i + 1;
+        while (j < ids.len and ids[j] == ids[i]) : (j += 1) {}
+        var xs = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_slice(&xs, x2, &[_]c_int{ @intCast(i), 0 }, 2, &[_]c_int{ @intCast(j), in_dim }, 2, &[_]c_int{ 1, 1 }, 2, self.s));
+        defer _ = mlx.mlx_array_free(xs);
+        const folded = if (self.adapters.get(ids[i])) |ad| if (ad.folded) |f| if (layer < f.len) @field(f[layer], field) else null else null else null;
+        if (folded) |t| {
+            parts[n] = try self.qmatmul(xs, t.w, t.s, t.b);
+        } else {
+            var ys = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_slice(&ys, y2, &[_]c_int{ @intCast(i), 0 }, 2, &[_]c_int{ @intCast(j), out_dim }, 2, &[_]c_int{ 1, 1 }, 2, self.s));
+            if (self.refForRow(ids[i], layer, field)) |ref| {
+                const moved = try lora.addTo(ys, xs, &.{ref.*}, self.s);
+                _ = mlx.mlx_array_free(ys);
+                ys = moved;
+            }
+            parts[n] = ys;
+        }
+        n += 1;
+        i = j;
+    }
+    const vec = mlx.mlx_vector_array_new_data(&parts, @intCast(n));
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var cat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(cat);
+    try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 0, self.s));
+    const yshape = mlx.getShape(cat);
+    var out = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_reshape(&out, cat, &[_]c_int{ rows, 1, yshape[yshape.len - 1] }, 3, self.s));
+    return out;
+}
+
+/// The adapter set `id`'s ref for `field`, null for the base row or an adapter that names none.
+pub fn refForRow(self: *const Trunk, id: u64, layer: u32, comptime field: []const u8) ?*const lora.Ref {
+    const ad = self.adapters.get(id) orelse return null;
+    if (layer >= ad.refs.len) return null;
+    return if (@field(ad.refs[layer], field)) |*r| r else null;
+}
+
+/// Apply each row's own adapter delta to a projection's output `y` (`[rows, 1, out]`): consecutive rows sharing an id
+/// form one group (the tick sorts by id, but the KV pad-waste cap may interleave them), each group's delta comes from
+/// its own refs, and the groups concatenate back. The caller owns the result; `y` is freed.
+pub fn addRowDeltas(self: *Trunk, y: mlx.mlx_array, x: mlx.mlx_array, layer: u32, comptime field: []const u8) !mlx.mlx_array {
+    return addRowDeltasImpl(self, y, x, layer, field, false);
+}
+
+fn addRowDeltasImpl(self: *Trunk, y: mlx.mlx_array, x: mlx.mlx_array, layer: u32, comptime field: []const u8, comptime head: bool) !mlx.mlx_array {
+    errdefer _ = mlx.mlx_array_free(y);
+    const ids = self.row_adapter_ids;
+    const rows: c_int = @intCast(ids.len);
+    const yshape = mlx.getShape(y);
+    const out_dim: c_int = yshape[yshape.len - 1];
+    // The projection's input width is the stream it reads (hyper-connections widen it past `hidden`).
+    const xshape = mlx.getShape(x);
+    const in_dim: c_int = xshape[xshape.len - 1];
+    var x2 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x2);
+    try mlx.check(mlx.mlx_reshape(&x2, x, &[_]c_int{ rows, in_dim }, 2, self.s));
+    var y2 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(y2);
+    try mlx.check(mlx.mlx_reshape(&y2, y, &[_]c_int{ rows, out_dim }, 2, self.s));
+    comptime std.debug.assert(MAX_BATCH_ROWS <= 64);
+    var parts: [64]mlx.mlx_array = undefined;
+    var n: usize = 0;
+    // The parts outlive this call: the concatenated result is lazy over them until the forward ends.
+    defer for (parts[0..n]) |p| {
+        self.row_delta_parts.append(self.allocator, p) catch {
+            _ = mlx.mlx_array_free(p);
+        };
+    };
+    var i: usize = 0;
+    while (i < ids.len) {
+        var j = i + 1;
+        while (j < ids.len and ids[j] == ids[i]) : (j += 1) {}
+        var xs = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(xs);
+        try mlx.check(mlx.mlx_slice(&xs, x2, &[_]c_int{ @intCast(i), 0 }, 2, &[_]c_int{ @intCast(j), in_dim }, 2, &[_]c_int{ 1, 1 }, 2, self.s));
+        var ys = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(ys);
+        try mlx.check(mlx.mlx_slice(&ys, y2, &[_]c_int{ @intCast(i), 0 }, 2, &[_]c_int{ @intCast(j), out_dim }, 2, &[_]c_int{ 1, 1 }, 2, self.s));
+        const ref: ?*const lora.Ref = if (head)
+            (if (ids[i] == 0)
+                (if (self.launch_lm_head.at.ctx != null) &self.launch_lm_head else null)
+            else if (self.adapters.get(ids[i])) |ad| (if (ad.lm_head.at.ctx != null) &ad.lm_head else null) else null)
+        else
+            self.refForRow(ids[i], layer, field);
+        if (ref) |r| {
+            parts[n] = try lora.addTo(ys, xs, &.{r.*}, self.s);
+            self.row_delta_parts.append(self.allocator, ys) catch {
+                _ = mlx.mlx_array_free(ys);
+            };
+        } else parts[n] = ys;
+        _ = mlx.mlx_array_free(xs);
+        n += 1;
+        i = j;
+    }
+    const vec = mlx.mlx_vector_array_new_data(&parts, @intCast(n));
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var cat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(cat);
+    try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 0, self.s));
+    var out = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_reshape(&out, cat, &[_]c_int{ rows, 1, out_dim }, 3, self.s));
+    _ = mlx.mlx_array_free(y);
+    return out;
+}
+
+/// The adapter set `id`'s ref for a MoE layer's `field`, keyed by its weights (a streamed pack stacks a copy).
+pub fn refForRowMw(self: *const Trunk, id: u64, mw: *const MoeMlpWeights, comptime field: []const u8) ?*const lora.Ref {
+    const ad = self.adapters.get(id) orelse return null;
+    const row = ad.by_mw.get(mw) orelse return null;
+    return if (@field(row, field)) |*r| r else null;
+}
+
+/// What a projection reads: the folded triple with no ref, else the base triple with the adapter's ref.
+pub inline fn projFor(self: *const Trunk, layer: u32, comptime field: []const u8, base_w: mlx.mlx_array, base_s: mlx.mlx_array, base_b: mlx.mlx_array) struct { w: mlx.mlx_array, s: mlx.mlx_array, b: mlx.mlx_array, ref: ?*const lora.Ref } {
+    if (self.foldedFor(layer, field)) |t| return .{ .w = t.w, .s = t.s, .b = t.b, .ref = null };
+    return .{ .w = base_w, .s = base_s, .b = base_b, .ref = self.loraRefFor(layer, field) };
+}
+
+/// The active adapter's LoRA ref for `field` (`q`, `k`, `v`, `o`, `shared_gate`, `shared_up`, `shared_down`), null
+/// when the adapter names none.
+pub inline fn loraRefFor(self: *const Trunk, layer: u32, comptime field: []const u8) ?*const lora.Ref {
+    const ad = self.active_adapter orelse return null;
+    if (layer >= ad.refs.len) return null;
+    const row = &ad.refs[layer];
+    return if (@field(row, field)) |*r| r else null;
 }
 
 /// The decode side copy of a dense attention weight, cached by the weight's pointer with its
@@ -274,7 +466,7 @@ pub fn applyVisionEmbeddingsWith(self: *Trunk, ctx: *ForwardCtx, h: mlx.mlx_arra
 }
 
 /// The head over a hidden of another dtype (a draft's), cast to the trunk's activation dtype first.
-pub fn lmHeadForeign(self: *const Trunk, x: mlx.mlx_array) !mlx.mlx_array {
+pub fn lmHeadForeign(self: *Trunk, x: mlx.mlx_array) !mlx.mlx_array {
     if (mlx.mlx_array_dtype(x) == self.actDtype()) return self.lmHeadProject(x);
     var xc = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(xc);
@@ -349,6 +541,65 @@ test "trunk qmatmul: a ternary 2-bit pack routes through qmv2; without the flag 
         try mlx.check(mlx.mlx_array_item_bool(&same, eq));
         try std.testing.expect(same);
     }
+}
+
+test "addRowDeltas: base rows untouched, adapter rows take their own delta" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const a = std.testing.allocator;
+    var t: Trunk = undefined;
+    t.adapters = .empty;
+    t.active_adapter = null;
+    t.s = s;
+    t.allocator = a;
+    t.row_delta_parts = .empty;
+    defer t.row_delta_parts.deinit(a);
+    defer t.adapters.deinit(a);
+    // Adapter 7's q delta: at [4, 1] all ones, bt [1, 4] all ones, scale 1 -- x @ at @ bt = row sum.
+    var at_h = [_]f32{ 1, 1, 1, 1 };
+    var bt_h = [_]f32{ 1, 1, 1, 1 };
+    const at32 = mlx.mlx_array_new_data(&at_h, &[_]c_int{ 4, 1 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(at32);
+    const bt32 = mlx.mlx_array_new_data(&bt_h, &[_]c_int{ 1, 4 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(bt32);
+    var at = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(at);
+    var bt = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bt);
+    try mlx.check(mlx.mlx_astype(&at, at32, .bfloat16, s));
+    try mlx.check(mlx.mlx_astype(&bt, bt32, .bfloat16, s));
+    const set = try a.create(trunk_mod.AdapterSet);
+    defer a.destroy(set);
+    set.* = .{ .id = 7 };
+    set.refs = try a.alloc(trunk_mod.LayerLora, 1);
+    defer a.free(set.refs);
+    set.refs[0] = .{ .q = .{ .at = at, .bt = bt, .scale = 1 } };
+    try t.adapters.put(a, 7, set);
+    // Two rows: row 0 is the base (id 0), row 1 adapter 7.
+    var x_h = [_]f32{ 1, 2, 3, 4, 1, 1, 1, 1 };
+    const x32 = mlx.mlx_array_new_data(&x_h, &[_]c_int{ 2, 1, 4 }, 3, .float32);
+    defer _ = mlx.mlx_array_free(x32);
+    var x = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x);
+    try mlx.check(mlx.mlx_astype(&x, x32, .bfloat16, s));
+    var y_h = [_]f32{ 10, 10, 10, 10, 20, 20, 20, 20 };
+    const y32 = mlx.mlx_array_new_data(&y_h, &[_]c_int{ 2, 1, 4 }, 3, .float32);
+    defer _ = mlx.mlx_array_free(y32);
+    var y = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_astype(&y, y32, .bfloat16, s));
+    t.row_adapter_ids = &.{ 0, 7 };
+    const out = try t.addRowDeltas(y, x, 0, "q");
+    defer _ = mlx.mlx_array_free(out);
+    // The result is bf16: cast to f32 before reading its data.
+    var outf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(outf);
+    try mlx.check(mlx.mlx_astype(&outf, out, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(outf));
+    const oh = mlx.mlx_array_data_float32(outf).?;
+    // Row 0 keeps y; row 1 adds x's row sum (4) to every element.
+    // bf16 storage rounds 10 to 10.0156: the bar is its own step, not exactness.
+    for (oh[0..4], [_]f32{ 10, 10, 10, 10 }) |got, want| try std.testing.expectApproxEqAbs(want, got, 0.05);
+    for (oh[4..8], [_]f32{ 24, 24, 24, 24 }) |got, want| try std.testing.expectApproxEqAbs(want, got, 0.05);
 }
 
 fn soloProjection(d: @import("../../../mlx/device.zig").Device, hidden: u32, k: u32, elems: usize) bool {

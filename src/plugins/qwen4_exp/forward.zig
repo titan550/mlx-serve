@@ -7,6 +7,7 @@ const mlx = @import("../../mlx/ffi.zig");
 const mrope = @import("../../sdk/vision/mrope.zig");
 const model_mod = @import("../../sdk/config/model.zig");
 const log = @import("../../sdk/util/log.zig");
+const capture = @import("../../sdk/util/capture.zig");
 const gather_qmv = @import("../../sdk/blocks/moe/gather_qmv.zig");
 const mtp = @import("mtp.zig");
 const standin = @import("../../sdk/diag/standin.zig");
@@ -47,6 +48,10 @@ const qwen4CompareRows = @import("../../sdk/testing/parity.zig").qwen4CompareRow
 const qwen4CompareTied = @import("../../sdk/testing/parity.zig").qwen4CompareTied;
 const qwen4ReadF32 = @import("../../sdk/testing/parity.zig").qwen4ReadF32;
 const HcRead = @import("hc.zig").HcRead;
+const hc_decode2 = @import("../../sdk/blocks/hc/hc_decode2.zig");
+const Ablation = @import("ablate.zig").Ablation;
+const servesAcross = @import("ablate.zig").servesAcross;
+const Request = @import("../../sdk/request/ablation.zig").Request;
 const HcPending = @import("hc_fused.zig").HcPending;
 const AttnVerifyInputs = @import("trunk/verify.zig").AttnVerifyInputs;
 const GdnVerifyInputs = @import("trunk/verify.zig").GdnVerifyInputs;
@@ -68,6 +73,10 @@ pub fn qwen4VerifyRowsEligible(self: *Trunk, token_rows: []const mlx.mlx_array, 
     // A tensor shard's MoE is half of each expert until `moeTensorParallel` adds the
     // peer's half; the grouped arm calls `moeVerifyRows` directly and would skip it.
     if (self.tp != null) return false;
+    // The grouped MoE verify arm applies routed-expert deltas but cannot carry a shared-expert delta.
+    // The explicit-base sentinel is the base trunk, so it keeps the arm.
+    const lora_mod = @import("../../sdk/weights/lora.zig");
+    for (ctxs) |c| if (c.adapter_id != 0 and c.adapter_id != lora_mod.FORCE_BASE_ID) return false;
     if (self.qwen4 == null or !mlx.streamIsGpu(self.s) or !moeRouterFusedEnabled() or
         token_rows.len < 2 or token_rows.len > 8 or token_rows.len != ctxs.len or
         self.config.hidden_size < 32 or self.config.num_experts_per_tok >= 32)
@@ -116,20 +125,35 @@ pub fn forwardQwen4VerifyRows(
         generation: u64,
         h: mlx.mlx_array,
         pending: ?HcPending = null,
+        /// This slot's row of `group`.
+        ablation: ?Ablation = null,
+        /// The same row as a deferred write's ablation, `row.seq` rows per slot.
+        write_ab: ?hc_decode2.Ablate = null,
     };
+    // Reached by symbol, past `Forward.ablation`: each slot's ablation is its engine context's; the joined reads take
+    // the group's rows at once.
+    if (ctxs.len > MAX_BATCH_ROWS) return error.TooManyRows;
+    var reqs: [MAX_BATCH_ROWS]?Request = undefined;
+    for (ctxs, 0..) |c, i| reqs[i] = c.ablation;
+    var group = try Ablation.fromRequests(self.allocator, reqs[0..ctxs.len], cfg.hidden_size);
+    defer if (group) |*g| g.deinit();
     var rows: [MAX_BATCH_ROWS]Row = undefined;
     var initialized: usize = 0;
     defer for (rows[0..initialized]) |*row| {
         if (row.pending) |*pending| pending.deinit();
         if (row.h.ctx != null) _ = mlx.mlx_array_free(row.h);
+        if (row.ablation) |*a| a.deinit();
     };
     var generation = self.fwd_gen;
     for (token_rows, ctxs, 0..) |tokens, ctx, i| {
         generation +%= 1;
         self.fwd_gen = generation;
         const seq = mlx.getShape(tokens)[1];
-        const emb = try self.embedding(tokens);
+        var ablation: ?Ablation = if (group) |*g| try g.slot(self.s, i) else null;
+        errdefer if (ablation) |*a| a.deinit();
+        var emb = try self.embedding(tokens);
         defer _ = mlx.mlx_array_free(emb);
+        if (ablation) |*a| try a.apply(self.s, &emb, 1);
         var h = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_tile(&h, emb, &.{ 1, 1, hc }, 3, self.s));
         errdefer _ = mlx.mlx_array_free(h);
@@ -147,9 +171,16 @@ pub fn forwardQwen4VerifyRows(
             .seq = seq,
             .generation = generation,
             .h = h,
+            .ablation = ablation,
+            .write_ab = if (ablation) |*a| a.pending(seq) else null,
         };
         initialized += 1;
     }
+    const joined_ab: ?hc_decode2.Ablate = if (group) |*g| blk: {
+        // One `per` serves every slot: unequal per-slot row counts would assign rows to the wrong direction.
+        for (rows[1..]) |r| if (r.seq != rows[0].seq) return error.AblationMixedSeq;
+        break :blk g.pending(rows[0].seq);
+    } else null;
 
     self.spec_capture_ssm = true;
     defer self.spec_capture_ssm = false;
@@ -174,7 +205,7 @@ pub fn forwardQwen4VerifyRows(
             self.fwd_gen = row.generation;
             if (layer.ple) |*pw| try self.addVerifyPle(row, pw, layer_idx, i);
         }
-        const joined_attn = try self.hcReadVerifyRows(rows[0..initialized], &layer.hc_attn.?);
+        const joined_attn = try self.hcReadVerifyRows(rows[0..initialized], &layer.hc_attn.?, joined_ab);
         defer if (joined_attn) |values| {
             for (values) |*value| if (value.mixed.ctx != null) value.deinit();
             self.allocator.free(values);
@@ -199,7 +230,7 @@ pub fn forwardQwen4VerifyRows(
                     .full => |fa| try self.qwen4AttnWith(row.ctx, read.mixed, &fa, &row.entries[layer_idx], @intCast(layer_idx), @intCast(row.offset), 0, 1, row.seq, true),
                 };
                 defer _ = mlx.mlx_array_free(attn);
-                try self.hcWriteOrDefer(&row.h, attn, read.inj, 1, row.seq, .{ .ctx = null }, &row.pending);
+                try self.hcWriteOrDefer(&row.h, attn, read.inj, 1, row.seq, .{ .ctx = null }, &row.pending, row.write_ab);
             }
         }
         if (group_projection) {
@@ -218,7 +249,7 @@ pub fn forwardQwen4VerifyRows(
                     .full => |*fa| try self.qwen4AttnWith(row.ctx, read.mixed, fa, &row.entries[layer_idx], @intCast(layer_idx), @intCast(row.offset), 0, 1, row.seq, true),
                 };
                 defer _ = mlx.mlx_array_free(attn);
-                try self.hcWriteOrDefer(&row.h, attn, read.inj, 1, row.seq, .{ .ctx = null }, &row.pending);
+                try self.hcWriteOrDefer(&row.h, attn, read.inj, 1, row.seq, .{ .ctx = null }, &row.pending, row.write_ab);
             }
         }
 
@@ -226,7 +257,7 @@ pub fn forwardQwen4VerifyRows(
         var read_count: usize = 0;
         defer for (reads[0..read_count]) |*read| read.deinit();
         var inputs: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
-        const joined_mlp = try self.hcReadVerifyRows(rows[0..initialized], &layer.hc_mlp.?);
+        const joined_mlp = try self.hcReadVerifyRows(rows[0..initialized], &layer.hc_mlp.?, joined_ab);
         defer if (joined_mlp) |values| {
             for (values) |*value| if (value.mixed.ctx != null) value.deinit();
             self.allocator.free(values);
@@ -252,7 +283,7 @@ pub fn forwardQwen4VerifyRows(
         }
         for (rows[0..initialized], mlp, reads[0..initialized]) |*row, value, read| {
             self.fwd_gen = row.generation;
-            try self.hcWriteOrDefer(&row.h, value, read.inj, 1, row.seq, .{ .ctx = null }, &row.pending);
+            try self.hcWriteOrDefer(&row.h, value, read.inj, 1, row.seq, .{ .ctx = null }, &row.pending, row.write_ab);
         }
         for (rows[0..initialized]) |*row| try glp.steer(self, layer_idx, &row.h, 1, row.seq, &row.pending);
     }
@@ -379,6 +410,17 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
         gens[i] = self.fwd_gen;
     }
 
+    // A per-row group carries its ids on the trunk: no single adapter serves it. The deactivation is deferred at
+    // FUNCTION scope: a defer inside the `if` body would disarm the adapter before the layer loop.
+    var activated = false;
+    defer if (activated) self.deactivateAdapter();
+    if (self.row_adapter_ids.len == 0) {
+        const aid = ctxs[0].adapter_id;
+        for (ctxs[1..]) |c| if (c.adapter_id != aid) return error.AdapterMixed;
+        _ = try self.activateAdapter(aid);
+        activated = true;
+    }
+
     var h = mlx.mlx_array_new();
     defer if (h.ctx != null) {
         _ = mlx.mlx_array_free(h);
@@ -432,7 +474,12 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
         defer pre.deinit();
         const attn_out = switch (lw.attn) {
             .linear => |la| blk: {
-                if (batch_proj and !la.combined_proj) {
+                const linear_lora = self.loraRefFor(@intCast(layer_idx), "lin_qkv") != null or
+                    self.loraRefFor(@intCast(layer_idx), "lin_z") != null or
+                    self.loraRefFor(@intCast(layer_idx), "lin_a") != null or
+                    self.loraRefFor(@intCast(layer_idx), "lin_b") != null or
+                    self.loraRefFor(@intCast(layer_idx), "lin_out") != null;
+                if (batch_proj and !la.combined_proj and !linear_lora) {
                     var gdn_in: GdnVerifyInputs = .{};
                     defer gdn_in.deinit();
                     gdn_in.qkv = try self.qmatmul(pre.mixed, la.qkv_w, la.qkv_s, la.qkv_b);
@@ -467,12 +514,17 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
             },
             .full => |fa| blk: {
                 const layer_u32: u32 = @intCast(layer_idx);
-                if (batch_proj) {
+                // Adapter rows recompute: the projected values would carry refs the projected arm refuses.
+                const attn_lora = self.loraRefFor(layer_u32, "q") != null or self.loraRefFor(layer_u32, "k") != null or self.loraRefFor(layer_u32, "v") != null;
+                if (batch_proj and !attn_lora) {
                     var attn_in: AttnVerifyInputs = .{};
                     defer attn_in.deinit();
-                    attn_in.q = try self.attnProj(pre.mixed, fa.q_w, fa.q_s, fa.q_b, true, layer_u32);
-                    attn_in.k = try self.attnProj(pre.mixed, fa.k_w, fa.k_s, fa.k_b, true, layer_u32);
-                    attn_in.v = try self.attnProj(pre.mixed, fa.v_w, fa.v_s, fa.v_b, true, layer_u32);
+                    const q_p = self.projFor(layer_u32, "q", fa.q_w, fa.q_s, fa.q_b);
+                    const k_p = self.projFor(layer_u32, "k", fa.k_w, fa.k_s, fa.k_b);
+                    const v_p = self.projFor(layer_u32, "v", fa.v_w, fa.v_s, fa.v_b);
+                    attn_in.q = try self.attnProj(pre.mixed, q_p.w, q_p.s, q_p.b, true, layer_u32, q_p.ref, "q");
+                    attn_in.k = try self.attnProj(pre.mixed, k_p.w, k_p.s, k_p.b, true, layer_u32, k_p.ref, "k");
+                    attn_in.v = try self.attnProj(pre.mixed, v_p.w, v_p.s, v_p.b, true, layer_u32, v_p.ref, "v");
                     if (fa.idx_qk_w.ctx != null and !qwen4Standin().attn_qsa) {
                         attn_in.idx_qk = try self.qmatmul(pre.mixed, fa.idx_qk_w, fa.idx_qk_s, fa.idx_qk_b);
                     }
@@ -489,7 +541,8 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
                     defer _ = mlx.mlx_array_free(joined_flat);
                     for (parts[0..made]) |p| _ = mlx.mlx_array_free(p);
                     made = 0;
-                    break :blk try self.attnProj(joined_flat, fa.o_w, fa.o_s, fa.o_b, true, layer_u32);
+                    const o_p = self.projFor(layer_u32, "o", fa.o_w, fa.o_s, fa.o_b);
+                    break :blk try self.attnProj(joined_flat, o_p.w, o_p.s, o_p.b, true, layer_u32, o_p.ref, "o");
                 }
                 for (0..n) |i| {
                     self.fwd_gen = gens[i];
@@ -505,7 +558,8 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
             },
         };
         defer _ = mlx.mlx_array_free(attn_out);
-        try self.hcWriteOrDefer(&h, attn_out, pre.inj, 1, total, lw.hc_mlp.?.inject_flat, &pending);
+        // A single slot folds its ablation into the deferred write; a joined batch refuses it (plugin.zig).
+        try self.hcWriteOrDefer(&h, attn_out, pre.inj, 1, total, lw.hc_mlp.?.inject_flat, &pending, if (n == 1) (if (self.ablation) |a| Ablation.pending(a, total) else null) else null);
 
         var pre2 = try self.hcReadPending(&h, &lw.hc_mlp.?, 1, total, &pending);
         defer pre2.deinit();
@@ -514,7 +568,7 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
             .dense => |*dw| try self.denseMLP(pre2.mixed, dw),
         };
         defer _ = mlx.mlx_array_free(mlp_out);
-        try self.hcWriteOrDefer(&h, mlp_out, pre2.inj, 1, total, if (layer_idx + 1 < n_layers) ml[layer_idx + 1].hc_attn.?.inject_flat else .{ .ctx = null }, &pending);
+        try self.hcWriteOrDefer(&h, mlp_out, pre2.inj, 1, total, if (layer_idx + 1 < n_layers) ml[layer_idx + 1].hc_attn.?.inject_flat else .{ .ctx = null }, &pending, if (n == 1) (if (self.ablation) |a| Ablation.pending(a, total) else null) else null);
         try glp.steer(self, layer_idx, &h, 1, total, &pending);
         if (prefillEvalCadenceApplies(total) and ((layer_idx + 1) % eval_cadence == 0 or layer_idx + 1 == n_layers)) {
             // One sync for every row: `evalCadencePoint`'s reason to name each conv_state holds per row.
@@ -547,19 +601,55 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
             _ = mlx.mlx_array_set(target, last);
         }
     }
+    var want_final = false;
+    for (ctxs) |ctx| if (ctx.capture_final_all != null) {
+        want_final = true;
+        break;
+    };
+    var mix_pending: ?HcPending = null;
+    defer if (mix_pending) |*pd| pd.deinit();
+    var mix_all: ?HcRead = null;
+    defer if (mix_all) |*all| all.deinit();
+    if (want_final) {
+        mix_all = try self.hcReadPending(&h, &self.qwen4_mixer, 1, total, &mix_pending);
+        for (ctxs, 0..) |ctx, i| {
+            const t = ctx.capture_final_all orelse continue;
+            const fin = try tokenSlice(self.s, mix_all.?.mixed, starts[i], seqs[i]);
+            defer _ = mlx.mlx_array_free(fin);
+            try capture.appendOrSet(t, fin, ctx.capture_hidden_accumulate, self.s);
+        }
+    }
     // The mixer and the head read only each row's last token.
     const idx = mlx.mlx_array_new_data(@ptrCast(&last_idx), &[_]c_int{@intCast(n)}, 1, .int32);
     defer _ = mlx.mlx_array_free(idx);
     var lasts = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(lasts);
     try mlx.check(mlx.mlx_take_axis(&lasts, h, idx, 1, self.s));
-    var no_pending: ?HcPending = null;
-    const mix = try self.hcReadPending(&lasts, &self.qwen4_mixer, 1, @intCast(n), &no_pending);
-    if (mix.inj.ctx != null) _ = mlx.mlx_array_free(mix.inj);
-    defer _ = mlx.mlx_array_free(mix.mixed);
-    const logits = try self.lmHeadProject(mix.mixed);
-    defer _ = mlx.mlx_array_free(logits);
-    const vocab = mlx.getShape(logits)[2];
+    var mixed = mlx.mlx_array_new();
+    defer {
+        if (mixed.ctx != null) _ = mlx.mlx_array_free(mixed);
+    }
+    if (mix_all) |*all| {
+        try mlx.check(mlx.mlx_take_axis(&mixed, all.mixed, idx, 1, self.s));
+    } else {
+        var no_pending: ?HcPending = null;
+        const mix = try self.hcReadPending(&lasts, &self.qwen4_mixer, 1, @intCast(n), &no_pending);
+        if (mix.inj.ctx != null) _ = mlx.mlx_array_free(mix.inj);
+        mixed = mix.mixed;
+    }
+    // Every row a capture slot: its logits are never read, so skip the vocabulary projection.
+    const skip_head = blk: {
+        for (ctxs) |ctx| if (!ctx.skip_lm_head) break :blk false;
+        break :blk true;
+    };
+
+    const logits = if (skip_head) mixed else try self.lmHeadProject(mixed);
+    defer {
+        if (!skip_head) _ = mlx.mlx_array_free(logits);
+    }
+    // A skip_head row carries the hidden state, not a vocabulary distribution: `width` is hidden_size there,
+    // and the caller reads the captures instead of these slices.
+    const width = mlx.getShape(logits)[2];
     var done: usize = 0;
     errdefer for (out_logits[0..done]) |a| {
         _ = mlx.mlx_array_free(a);
@@ -567,7 +657,7 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
     for (0..n) |i| {
         const r: c_int = @intCast(i);
         out_logits[i] = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_slice(&out_logits[i], logits, &.{ 0, r, 0 }, 3, &.{ 1, r + 1, vocab }, 3, &.{ 1, 1, 1 }, 3, self.s));
+        try mlx.check(mlx.mlx_slice(&out_logits[i], logits, &.{ 0, r, 0 }, 3, &.{ 1, r + 1, width }, 3, &.{ 1, 1, 1 }, 3, self.s));
         done += 1;
     }
 }
@@ -633,6 +723,12 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     self.spec_capture_ssm = ctx.capture_ssm_seq;
     defer self.spec_capture_ssm = false;
 
+    // The plugin's ablation (`Forward.ablation`), else the engine context's where the engine calls the trunk by symbol.
+    var from_ctx = if (self.ablation == null) try Ablation.fromRequests(self.allocator, &.{ctx.ablation}, cfg.hidden_size) else null;
+    defer if (from_ctx) |*v| v.deinit();
+    const abl: ?*const Ablation = self.ablation orelse if (from_ctx) |*v| v else null;
+    if (abl != null and !servesAcross(self.dist_peer != null, self.tp != null)) return error.AblationAcrossCluster;
+
     var h = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(h);
     if (stream_in) |st| {
@@ -646,6 +742,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
             emb = try self.applyVisionEmbeddingsWith(ctx, emb, token_ids);
         }
         defer _ = mlx.mlx_array_free(emb);
+        if (abl) |a| try a.apply(self.s, &emb, 1);
         const reps = [_]c_int{ 1, 1, hc };
         try mlx.check(mlx.mlx_tile(&h, emb, &reps, 3, self.s));
     }
@@ -653,6 +750,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     const batch: c_int = x_shape[0];
     const seq_len: c_int = x_shape[1];
     const is_prefill = seq_len > 1;
+    const write_ab: ?hc_decode2.Ablate = if (abl) |a| a.pending(seq_len) else null;
 
     if (self.qwen4_stream_f32 or env.onCached(&qwen4_stream_f32_env, .QWEN4_STREAM_F32)) {
         var h32 = mlx.mlx_array_new();
@@ -711,8 +809,9 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
 
         if (lw.ple) |*pw| {
             try self.hcFlush(&h, batch, seq_len, &pending);
-            const add = try self.pleForward(ctx, h, token_ids, pw, entry, layer_idx, batch, seq_len);
+            var add = try self.pleForward(ctx, h, token_ids, pw, entry, layer_idx, batch, seq_len);
             defer _ = mlx.mlx_array_free(add);
+            if (abl) |a| try a.apply(self.s, &add, hc);
             var h_ple = mlx.mlx_array_new();
             try mlx.check(mlx.mlx_add(&h_ple, h, add, self.s));
             _ = mlx.mlx_array_free(h);
@@ -741,7 +840,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
             Qwen4Trace.set(&tr.inj_attn, pre.inj);
             Qwen4Trace.set(&tr.attn_out, attn_out);
         };
-        if (si.hc) h = try self.hcWrite(h, attn_out, pre.inj, batch, seq_len) else try self.hcWriteOrDefer(&h, attn_out, pre.inj, batch, seq_len, lw.hc_mlp.?.inject_flat, &pending);
+        if (si.hc) h = try self.hcWriteAblated(h, attn_out, pre.inj, batch, seq_len, write_ab) else try self.hcWriteOrDefer(&h, attn_out, pre.inj, batch, seq_len, lw.hc_mlp.?.inject_flat, &pending, write_ab);
         if (prof.timing) try self.hcFlush(&h, batch, seq_len, &pending);
         try prof.lap(h, .hc_write);
 
@@ -759,7 +858,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
             Qwen4Trace.set(&tr.inj_mlp, pre2.inj);
             Qwen4Trace.set(&tr.mlp_out, mlp_out);
         };
-        if (si.hc) h = try self.hcWrite(h, mlp_out, pre2.inj, batch, seq_len) else try self.hcWriteOrDefer(&h, mlp_out, pre2.inj, batch, seq_len, if (layer_idx + 1 < layerCap(cfg.num_hidden_layers)) ml[layer_idx + 1].hc_attn.?.inject_flat else .{ .ctx = null }, &pending);
+        if (si.hc) h = try self.hcWriteAblated(h, mlp_out, pre2.inj, batch, seq_len, write_ab) else try self.hcWriteOrDefer(&h, mlp_out, pre2.inj, batch, seq_len, if (layer_idx + 1 < layerCap(cfg.num_hidden_layers)) ml[layer_idx + 1].hc_attn.?.inject_flat else .{ .ctx = null }, &pending, write_ab);
         if (prof.timing) try self.hcFlush(&h, batch, seq_len, &pending);
         try glp.steer(self, layer_idx, &h, batch, seq_len, &pending);
         try prof.lap(h, .hc_write);
@@ -840,6 +939,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
             if (cid + 1 == n_cap) _ = mlx.mlx_array_set(slot, final);
         }
     };
+    if (ctx.capture_final_all) |target| _ = mlx.mlx_array_set(target, final);
     if (ctx.skip_lm_head) return final;
     errdefer _ = mlx.mlx_array_free(final);
     const logits = try self.lmHeadProject(final);

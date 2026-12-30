@@ -25,7 +25,6 @@ const mtp_mod = @import("sdk/spec/mtp/mtp.zig");
 const chat_mod = @import("host/chat/chat.zig");
 const server_mod = @import("host/http/server.zig");
 const memory_ceiling = @import("host/registry/memory_ceiling.zig");
-const ablation_api = @import("host/api/ablation.zig");
 const launchSsmCheckpointStride = @import("engines/mlx/admission/hot_cache_plan.zig").launchSsmCheckpointStride;
 const ane_lm = @import("engines/ane/lm.zig");
 const status = @import("host/status.zig");
@@ -40,6 +39,7 @@ const gen_mod = @import("host/media_jobs/gen.zig");
 const cli_mod = @import("host/cli/cli.zig");
 const keyfile = @import("host/keyfile.zig");
 const lora_stack = @import("sdk/weights/lora.zig");
+const adapters_mod = @import("sdk/weights/adapters.zig");
 const glp_stack = @import("sdk/weights/glp.zig");
 
 // codesign names an executable after its embedded Info.plist; without one it makes up a new name for
@@ -161,8 +161,9 @@ fn printUsage(io: std.Io) void {
         \\Options:
         \\  --model <dir>       Path to MLX model directory
         \\  --lora <spec>       Apply a LoRA adapter (PEFT or mlx-lm) to the model: a
-        \\                      directory with adapter_config.json, or a safetensors
-        \\                      file; optional trailing :<scale> overrides its scale
+        \\                      bare adapter name under the adapter root, or an
+        \\                      absolute directory/safetensors file; optional
+        \\                      trailing :<scale> overrides its scale
         \\  --lora-module <a>=<spec>[:<scale>]
         \\                      Serve an adapter as its own model named <alias>
         \\                      beside the base (one resident base, repeatable;
@@ -384,9 +385,6 @@ fn printUsage(io: std.Io) void {
         \\                        off (default), 4, 8     — affine group quant.
         \\                          Per-request override via the `kv_quant`
         \\                          body field.
-        \\  --ablation-profiles <dir> --ablation-key-file <path>
-        \\                      Per-request directional ablation (docs/api.md);
-        \\                        the key file is 0600, at least 32 bytes.
         \\  --cache-transfer    Enable HTTP KV-cache transfer (`POST /v1/cache/export`
         \\                        and `POST /v1/cache/import`) for loopback peers.
         \\  --cache-transfer-key-file <path>
@@ -636,15 +634,6 @@ fn printUsage(io: std.Io) void {
     stdout_w.interface.flush() catch {};
 }
 
-/// A CLI adapter path is absolute like `--model` has to be: a relative spec resolves against the
-/// process's cwd ONCE, at launch — the server cwd a client can never see never names an adapter.
-fn loraAbs(io: std.Io, allocator: std.mem.Allocator, path: []const u8) []const u8 {
-    if (std.fs.path.isAbsolute(path)) return path;
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const n = std.Io.Dir.cwd().realPathFile(io, path, &buf) catch |e| loraRefuse(e, path);
-    return allocator.dupe(u8, buf[0..n]) catch @panic("out of memory");
-}
-
 /// The launch's adapter-path check: a spec counts as found only when it RESOLVES to a readable
 /// weights file — a PEFT directory layout included (`validatePath` alone refuses directories).
 fn loraAdmit(io: std.Io, allocator: std.mem.Allocator, spec: []const u8) !void {
@@ -654,6 +643,17 @@ fn loraAdmit(io: std.Io, allocator: std.mem.Allocator, spec: []const u8) !void {
 
 /// An alias that names a real model id can never select its adapter — the registry id wins at
 /// resolve time — so a colliding alias refuses the launch instead of letting the flag lie.
+fn launchAdapterReason(e: adapters_mod.Error) []const u8 {
+    return switch (e) {
+        error.BadAdapterName => "adapter not found (use a bare name under the adapter root or an absolute path)",
+        error.AdapterNotFound => "adapter not found (no such adapter directory or weights file)",
+        error.AdapterOutsideRoot => "the adapter resolves outside the adapter root",
+        error.BadAdapterManifest => "the adapter manifest or files are invalid",
+        error.InvalidAdapterRoot => "MLX_SERVE_ADAPTERS_DIR must be an absolute path",
+        error.OutOfMemory => "out of memory",
+    };
+}
+
 fn loraRefuseShadow(alias: []const u8) noreturn {
     log.err("--lora-module alias '{s}' shadows a model id; rename the alias\n", .{alias});
     std.process.exit(1);
@@ -861,8 +861,6 @@ pub fn main(init: std.process.Init) !void {
     // mlx_quantized_matmul instead of dequantizing through DenseKVView.
     // Off by default — only the `.affine` cache scheme has a fused path.
     var kv_attn_mode: server_mod.KvAttnMode = .auto;
-    var ablation_profiles: ?[]const u8 = null;
-    var ablation_key_file: ?[]const u8 = null;
     var api_key_file: ?[]const u8 = null;
     var api_key_given = false;
     var api_key_env_given = false;
@@ -1429,12 +1427,6 @@ pub fn main(init: std.process.Init) !void {
             }
         } else if (std.mem.eql(u8, args[i], "--mlx-gguf")) {
             mlx_gguf_enabled = true;
-        } else if (std.mem.eql(u8, args[i], "--ablation-profiles") and i + 1 < args.len) {
-            i += 1;
-            ablation_profiles = args[i];
-        } else if (std.mem.eql(u8, args[i], "--ablation-key-file") and i + 1 < args.len) {
-            i += 1;
-            ablation_key_file = args[i];
         } else if (std.mem.eql(u8, args[i], "--cache-transfer")) {
             cache_transfer_loopback = true;
         } else if (std.mem.eql(u8, args[i], "--cache-transfer-key-file") and i + 1 < args.len) {
@@ -1557,12 +1549,45 @@ pub fn main(init: std.process.Init) !void {
             log.err("--lora / --lora-module need --model <dir> to adapt\n", .{});
             std.process.exit(1);
         }
-        // Paths are checked here, not while parsing: an adapter under no --model is the louder
-        // refusal, and a bad path is on our side of the load — an exit-1 launch refusal, never a
-        // load failure after the model is billed. A spec is absolute before it resolves (a PEFT
-        // dir to its weights file): validatePath alone refuses the directory layout.
-        if (lora_single) |*l| l.path = loraAbs(io, allocator, l.path);
-        for (lora_modules[0..lora_module_n]) |*m| m.path = loraAbs(io, allocator, m.path);
+        // Specs are resolved here, after the --model requirement: a bare name resolves under the adapter
+        // root (manifest defaults fill an omitted scale); absolute paths are the local escape hatch.
+        if (lora_single) |*l| {
+            const raw = l.path;
+            const res = adapters_mod.resolve(allocator, io, raw) catch |e| {
+                log.err("--lora: adapter '{s}': {s}\n", .{ raw, launchAdapterReason(e) });
+                std.process.exit(1);
+            };
+            // A package is selectable at launch when it carries a lora part; its pin is enforced when a request resolves it.
+            const pkg_lora = if (res.package) |p| p.lora else null;
+            if (pkg_lora == null) {
+                log.err("--lora: '{s}' has no lora part; select it with the request's adapters field\n", .{raw});
+                std.process.exit(1);
+            }
+            if (!res.under_root) log.info("[adapter] launch --lora resolved to {s}\n", .{res.path});
+            l.path = res.path;
+            l.reference = res.reference;
+            l.scale_override = l.scale;
+            l.scale = l.scale orelse pkg_lora.?.scale;
+            l.manifest_hash = res.manifest_hash;
+        }
+        for (lora_modules[0..lora_module_n]) |*m| {
+            const raw = m.path;
+            const res = adapters_mod.resolve(allocator, io, raw) catch |e| {
+                log.err("--lora-module {s}: adapter '{s}': {s}\n", .{ m.alias, raw, launchAdapterReason(e) });
+                std.process.exit(1);
+            };
+            const pkg_lora = if (res.package) |p| p.lora else null;
+            if (pkg_lora == null) {
+                log.err("--lora-module {s}: '{s}' has no lora part; select it with the request's adapters field\n", .{ m.alias, raw });
+                std.process.exit(1);
+            }
+            if (!res.under_root) log.info("[adapter] launch --lora-module {s} resolved to {s}\n", .{ m.alias, res.path });
+            m.path = res.path;
+            m.reference = res.reference;
+            m.scale_override = m.scale;
+            m.scale = m.scale orelse pkg_lora.?.scale;
+            m.manifest_hash = res.manifest_hash;
+        }
         const primary_id = dirBasename(model_dir);
         for (lora_modules[0..lora_module_n]) |m| {
             if (lora_stack.aliasShadows(m.alias, primary_id, &.{})) loraRefuseShadow(m.alias);
@@ -1808,7 +1833,6 @@ pub fn main(init: std.process.Init) !void {
         .affine => log.info("[args] kv-quant: affine {d}-bit (group={d})\n", .{ kv_quant_config.bits, kv_quant_config.group_size }),
     }
     log.info("[args] kv-attn-mode: {s}\n", .{@tagName(kv_attn_mode)});
-    server_mod.g_ablation = ablation_api.launch(allocator, io, ablation_profiles, ablation_key_file) catch std.process.exit(1);
 
     // Set GPU as default
     var metal_avail: bool = false;

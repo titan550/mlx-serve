@@ -546,7 +546,6 @@ fn llmTestFilters(b: *std.Build, plugin_names: []const []const u8, pure_media: [
         "engines.mlx.plugin.proof",
         "engines.mlx.plugin.mlx_lm_configs_test.",
         "engines.mlx.plugin.deepseek_test.",
-        "host.media_jobs.plugin.clef_flip_test.",
     }) catch @panic("OOM");
     for (plugin_names) |n| {
         const is_pm = for (pure_media) |m| {

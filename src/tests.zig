@@ -29,7 +29,6 @@ test {
     _ = @import("host/media_jobs/plugin/served.zig");
     _ = @import("host/media_jobs/plugin/engine.zig");
     _ = @import("host/media_jobs/plugin/flip_test.zig");
-    _ = @import("host/media_jobs/plugin/clef_flip_test.zig");
     _ = @import("host/media_jobs/plugin/flip_image_test.zig");
     _ = @import("plugins/gemma4/gelu_ple_test.zig");
     _ = @import("sdk/quant/gguf/claim_test.zig");
@@ -294,6 +293,7 @@ test {
     _ = @import("sdk/decision/job.zig");
     _ = @import("sdk/decision/trunk.zig");
     _ = @import("plugins/clef/clef.zig");
+    _ = @import("plugins/clef/flip_test.zig");
     _ = @import("plugins/clef/http_test.zig");
     _ = @import("plugins/kokoro/g2p.zig");
     _ = @import("sdk/tokenizer/tokenizer.zig");

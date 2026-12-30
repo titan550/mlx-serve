@@ -239,6 +239,12 @@ pub const SubmitParams = struct {
     client: metrics_mod.Client = .other,
     /// The request's `X-MLX-Priority: high` (`Conn.priority`).
     priority: bool = false,
+    /// Request-level reuse-stale policy (`cache.reuse_stale` or the `X-MLX-KV-Reuse-Stale: 1` alias): null uses the
+    /// model setting default, true opts in, false opts out. Opt-in and lossy; refused for hybrid state.
+    kv_reuse_stale_request: ?bool = null,
+    /// Request-level cache namespace policy (`cache.namespace`): null uses the operator default
+    /// (`MLX_SERVE_ADAPTER_SHARED_KV`), false isolates the adapter namespace, true shares the base namespace (lossy).
+    cache_shared: ?bool = null,
     /// Qwen3-VL interleaved M-RoPE: server-computed flat [3 × mrope_total] i32
     /// position-id table + decode delta. Ownership of `mrope_pos` transfers to
     /// the slot; freed on slot.deinit. Null for non-image / non-Qwen requests.
@@ -253,6 +259,8 @@ pub const SubmitParams = struct {
     /// The request's LoRA adapter (`--lora-module` alias, `sdk/weights/lora.zig` `serverAdapterId`): the
     /// engine stamps it onto the plugin forward, and it keys the slot's cache variant. 0 = the base model.
     adapter_id: u64 = 0,
+    /// Base-namespace epoch captured when the router resolved this request's adapter identity.
+    adapter_base_epoch: ?u64 = null,
     /// The request named the model's `+glp` variant: steered with the vector its load armed (`abi.Forward.glp`).
     glp: bool = false,
     /// A spoken reply (the model's `SpeechFacts`); null = text only.

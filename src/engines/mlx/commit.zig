@@ -16,6 +16,7 @@ const testing = std.testing;
 const publishHotCacheResidency = @import("cache/budget.zig").publishHotCacheResidency;
 const Scheduler = @import("scheduler.zig").Scheduler;
 const Slot = @import("slot.zig").Slot;
+const lora = @import("../../sdk/weights/lora.zig");
 
 fn dflashContextCoversPrefix(context_len: usize, prefix_len: usize) bool {
     return context_len == prefix_len;
@@ -221,7 +222,8 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
         return;
     };
     // The KV cache keys no variant: a slot that ran one leaves nothing there.
-    if (slot.cache_variant != 0) return;
+    // An adapter slot commits under its namespace; only an ablation/GLP variant keeps the cache off.
+    if (slot.cache_variant != 0 and !slot.isAdapterRequest()) return;
     const gen_ptr = if (slot.legacy_gen) |*g| g else {
         // A Generator-less slot whose cache is non-empty is a prefill the
         // client disconnected from mid-chunk-loop: initWithOptions threw
@@ -347,7 +349,7 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
             .tail_hidden = if (mtp_tail.ctx != null) mtp_tail else null,
         };
     };
-    const finish_st = hc.commitWithMediaState(&slot.cache, total_tokens, slot.has_tools, slot.media, slot.cache_key, ssm_cps_opt, dflash_commit, mtp_commit, slot.full_prompt.len, gen_ptr.takeRingTail()) catch |err| {
+    const finish_st = hc.commitWithMediaState(&slot.cache, total_tokens, slot.has_tools, slot.media, slot.cache_key, slot.adapterNamespace(), ssm_cps_opt, dflash_commit, mtp_commit, slot.full_prompt.len, gen_ptr.takeRingTail()) catch |err| {
         // Ownership of the checkpoints transferred to the cache regardless of
         // the outcome — its error paths free them (#330 adjacent: freeing
         // here too was a double free, with a different allocator).
@@ -408,7 +410,7 @@ fn commitCancelledPrefillSlot(slot: *Slot, hc: *prefix_cache_mod.HotPrefixCache)
     // its error paths free them (#330 adjacent) — so detach from the slot
     // BEFORE the call or Slot.deinit frees them a second time.
     slot.cancelled_prefill = .{};
-    const st = hc.commitWithMediaState(&slot.cache, slot.full_prompt[0..len], slot.has_tools, slot.media, slot.cache_key, cps, null, null, len, null) catch |err| {
+    const st = hc.commitWithMediaState(&slot.cache, slot.full_prompt[0..len], slot.has_tools, slot.media, slot.cache_key, slot.adapterNamespace(), cps, null, null, len, null) catch |err| {
         log.warn("[hot-cache] cancelled-prefill commit failed: {s}\n", .{@errorName(err)});
         return;
     };
@@ -596,6 +598,7 @@ test "commitModuleDecodeEnd: preserves whole snapshots across Phase 2 stop, DSpa
     var sch: Scheduler = undefined;
     sch.allocator = testing.allocator;
     var slot: Slot = undefined;
+    slot.cache_namespace = 0;
     slot.full_prompt = &prompt;
     slot.vision_embeddings = null;
     slot.media = &.{};
@@ -895,6 +898,7 @@ test "commitSlotIfApplicable: settles pending mtp_hist_stash for tail_hidden and
             slot.media = &.{};
             slot.cache_key = 1;
             slot.session = 1;
+            slot.cache_namespace = 0;
             slot.cache = trunk_kv;
             slot.legacy_gen = gen;
             defer {
@@ -927,4 +931,29 @@ test "commitSlotIfApplicable: settles pending mtp_hist_stash for tail_hidden and
 
     try runCase(a, s, false);
     try runCase(a, s, true);
+}
+
+test "commitSlotEligible accepts adapter slots; adapterNamespace resolves per arm" {
+    var cache = prefix_cache_mod.HotPrefixCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    var slot: Slot = undefined;
+    slot.prefix_cache = &cache;
+    slot.error_code = null;
+    slot.legacy_gen = null;
+    slot.was_pad_only = false;
+    slot.adapter_shared_kv = false;
+    slot.adapter_reuse_stale = false;
+    slot.ctx.adapter_id = 7;
+    slot.cache_namespace = lora.mixAdapterEpoch(7, lora.adapterCacheEpoch(7));
+    try testing.expect(commitSlotEligible(&slot));
+    try testing.expectEqual(lora.mixAdapterEpoch(7, lora.adapterCacheEpoch(7)), slot.adapterNamespace());
+    slot.ctx.adapter_id = 0;
+    slot.cache_namespace = lora.adapterCacheEpoch(0);
+    try testing.expect(commitSlotEligible(&slot));
+    try testing.expectEqual(lora.adapterCacheEpoch(0), slot.adapterNamespace());
+    slot.ctx.adapter_id = 7;
+    slot.adapter_shared_kv = true;
+    slot.cache_namespace = lora.adapterCacheEpoch(0);
+    try testing.expect(commitSlotEligible(&slot));
+    try testing.expectEqual(lora.adapterCacheEpoch(0), slot.adapterNamespace());
 }

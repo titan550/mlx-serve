@@ -1059,6 +1059,41 @@ pub fn initWithOptions(
         }
     }.f;
 
+    // A capture slot's logits are the hidden a decision head reads, not a vocabulary distribution: it samples
+    // nothing (the reserved-id mask is vocab-wide) and decodes nothing.
+    if (ctx.skip_lm_head) {
+        _ = mlx.mlx_array_free(logits);
+        var gen = Generator{
+            .xfm = xfm,
+            .ctx = ctx,
+            .tok = tok,
+            // A capture slot decodes nothing (`done` is true), so this sentinel never reaches a sampler or an
+            // EOS comparison. It is outside every vocabulary, so a leak in a release build fails loudly rather
+            // than sampling a real token.
+            .next_token_id = std.math.maxInt(u32),
+            .step = 0,
+            .max_tokens = max_tokens,
+            .sampling = sampling,
+            .answer_temperature = answer_temperature,
+            .prompt_tokens = @intCast(prompt_ids.len),
+            .completion_tokens = 0,
+            .finish_reason = "length",
+            .done = true,
+            .eos_token_ids = eos_token_ids,
+            .generated_ids = std.ArrayList(u32).empty,
+            .timeout_ns = 0,
+            .timer = io_util.Stopwatch.init(io),
+            .last_hidden = if (has_captured_hidden) captured_hidden else mlx.mlx_array_new(),
+            .has_last_hidden = has_captured_hidden,
+            .prompt_ids_owned = prompt_owned,
+            .prompt_ids_alloc = allocator,
+        };
+        // The sentinel is safe only while a capture slot never decodes: pin the invariant.
+        std.debug.assert(gen.done);
+        attachCp(&gen, &ssm_checkpoints, &ring_tail, allocator);
+        return finishGen(gen, options);
+    }
+
     // Constrained generation skips the lazy first-sample fast path: we cannot
     // sample the first token until we have applied the grammar mask, and we
     // cannot pipeline because grammar advancement depends on the realized id.

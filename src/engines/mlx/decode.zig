@@ -1,6 +1,8 @@
 //! The decode tick: grouping, single-slot ticks.
 
 const std = @import("std");
+const lora = @import("../../sdk/weights/lora.zig");
+const plugin_config = @import("plugin/config.zig");
 const keep_awake = @import("runtime/keep_awake.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const transformer_mod = @import("transformer.zig");
@@ -50,6 +52,24 @@ fn guardSpentTick(sch: *Scheduler, s: *Slot) !bool {
         s.markError(@errorName(e));
         return true;
     };
+}
+
+/// Batch partition order: model pointer, then adapter id.
+fn adapterGroupLess(a: *Slot, b: *Slot) bool {
+    if (@intFromPtr(a.model) != @intFromPtr(b.model)) return @intFromPtr(a.model) < @intFromPtr(b.model);
+    return a.ctx.adapter_id < b.ctx.adapter_id;
+}
+
+/// Two slots may share one batched forward only when both the model and the adapter id match, unless the model
+/// serves per-row adapter deltas (`Caps.adapter_rows`): then one group carries each row's own adapter. Explicit base
+/// (`FORCE_BASE_ID`) keeps its own key: it clears the launch lm_head delta, adapter 0 keeps it.
+fn sameAdapterGroup(a: *Slot, b: *Slot) bool {
+    if (a.model != b.model) return false;
+    if (a.ctx.adapter_id == b.ctx.adapter_id) return true;
+    // An explicit-base row clears the launch head delta, which a mixed group cannot do per row: it stays alone.
+    if (a.ctx.adapter_id == lora.FORCE_BASE_ID or b.ctx.adapter_id == lora.FORCE_BASE_ID) return false;
+    const cfg = a.model.config orelse return false;
+    return if (cfg.plugin) |p| p.parsed.caps.adapter_rows else false;
 }
 
 pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
@@ -190,14 +210,14 @@ pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
     // we only need contiguous runs per model.
     std.sort.pdq(*Slot, batchable_buf[0..batchable_n], {}, struct {
         fn lt(_: void, a: *Slot, b: *Slot) bool {
-            return @intFromPtr(a.model) < @intFromPtr(b.model);
+            return adapterGroupLess(a, b);
         }
     }.lt);
 
     var start: usize = 0;
     while (start < batchable_n) {
         var end = start + 1;
-        while (end < batchable_n and batchable_buf[end].model == batchable_buf[start].model) end += 1;
+        while (end < batchable_n and sameAdapterGroup(batchable_buf[end], batchable_buf[start])) end += 1;
         var group = batchable_buf[start..end];
         // Cap the group by padding waste: the batched kernel pads every slot's
         // KV to the longest in the group, so one long-context stream would make
@@ -481,6 +501,42 @@ fn expectSoloMtpRoundFailure(latched: ?[:0]const u8, want: []const u8) !void {
     try testing.expect(slot.legacy_gen.?.spec_cost_solo);
     try testing.expectEqual(@as(u32, 0), slot.legacy_gen.?.mtp_group_cap);
     try testing.expectEqual(@as(u64, 0), sch.inflight_generated_tokens.load(.monotonic));
+}
+
+test "adapter batch partition: same adapter groups, different adapters split" {
+    var cfg = std.mem.zeroes(@import("../../sdk/config/model.zig").ModelConfig);
+    var m1: model_registry_mod.LoadedModel = undefined;
+    m1.transformer = null;
+    m1.config = &cfg;
+    var m2: model_registry_mod.LoadedModel = undefined;
+    m2.transformer = null;
+    m2.config = &cfg;
+    var s: [3]Slot = undefined;
+    var moe: [3]usize = .{ 0, 0, 0 };
+    for (&s, 0..) |*slot, i| {
+        slot.ctx = .{ .cache = &slot.cache, .moe_seq_offset = &moe[i], .ssm_entries = &.{}, .capture_hidden = null, .vision_embeddings = null };
+        slot.model = if (i == 2) &m2 else &m1;
+        slot.ctx.adapter_id = if (i == 1) 7 else 0;
+    }
+    var slots = [_]*Slot{ &s[0], &s[1], &s[2] };
+    std.sort.pdq(*Slot, &slots, {}, struct {
+        fn lt(_: void, a: *Slot, b: *Slot) bool {
+            return adapterGroupLess(a, b);
+        }
+    }.lt);
+    try testing.expect(sameAdapterGroup(slots[0], slots[0]));
+    try testing.expect(!sameAdapterGroup(slots[0], slots[1]));
+    try testing.expect(!sameAdapterGroup(slots[1], slots[2]));
+    try testing.expect(slots[0].model == &m1 and slots[0].ctx.adapter_id == 0);
+    try testing.expect(slots[1].model == &m1 and slots[1].ctx.adapter_id == 7);
+    try testing.expect(slots[2].model == &m2);
+    // A model serving per-row adapter deltas lets different ids share one group; an explicit-base row keeps its own.
+    var binding: plugin_config.Binding = .{ .table = undefined, .parsed = .{ .caps = .{ .adapter_rows = true } } };
+    cfg.plugin = &binding;
+    try testing.expect(sameAdapterGroup(slots[0], slots[1]));
+    try testing.expect(!sameAdapterGroup(slots[1], slots[2]));
+    slots[1].ctx.adapter_id = lora.FORCE_BASE_ID;
+    try testing.expect(!sameAdapterGroup(slots[0], slots[1]));
 }
 
 test "a failed solo MTP round fails only its own request" {

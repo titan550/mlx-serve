@@ -219,7 +219,7 @@ fn prefillBatchTokens(sch: *Scheduler, buf: []*Slot, len: usize, comptime prefil
 fn joinsGroup(sch: *Scheduler, lead: *Slot, slot: *Slot, cur_tokens: *usize, cur_rows: usize) bool {
     if (slot.cancelled.load(.acquire) or slotSingleFlight(sch.no_batched_decode, slot) or warm_requests.liveSlot(sch) != null) return false;
     const f = prefill_rows.factOf(slot, sch.no_batched_decode);
-    if (!f.eligible or f.model != @intFromPtr(lead.model)) return false;
+    if (!f.eligible or f.model != @intFromPtr(lead.model) or f.adapter != lead.ctx.adapter_id) return false;
     if (cur_rows >= prefill_rows.GROUP_MIN_ROWS and cur_tokens.* + f.tail > prefill_rows.GROUP_MAX_TOKENS) return false;
     cur_tokens.* += f.tail;
     return true;

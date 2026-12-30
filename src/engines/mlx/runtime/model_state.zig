@@ -67,6 +67,8 @@ pub fn freeMlx(self: *LoadedModel) void {
 /// Used by eviction so the registry keeps the entry around as `.unloaded` for
 /// later listing/reload, and by `Scheduler.deinit`.
 pub fn unloadResident(self: *LoadedModel) void {
+    const hr = registry.head_resident_shared.get();
+    if (hr.cleanup) |f| f(self);
     // A Thunderbolt pair's model unloads on both Macs; its next load plans again.
     if (distributed.serves(self.path)) distributed.release();
     self.closeEngine();

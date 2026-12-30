@@ -827,9 +827,19 @@ pub fn facts(c: *Config) abi.Parsed {
         .video = c.qwen_vision,
         // The launch's GLP vector steers every pass that runs the decoder layers (`glp.zig`).
         .glp = true,
-        // `--lora` serves an `lm_head` adapter unfused (`trunk.lm_head_lora`); trunk projections are
-        // not targets — an adapter naming one is refused at load (`UnknownAdapterModule`/`LoraUnmatched`).
+        // Adapters attach to attention, the shared expert, routed experts and lm_head (`lora.zig`);
+        // chat starts on adapter 0 and each request may name its own adapter id.
         .lora = true,
+        .lora_per_request = true,
+        // A batched group may mix adapters: each row's delta comes from `Forward.adapter_ids`.
+        .adapter_rows = true,
+        .capture_self = true,
+        // The seam is a trunk capability, not a configured head: a selected adapter package supplies its
+        // own head, else a head bundled in the pack directory serves adapter-less requests.
+        .decision_trunk = true,
+        // Every residual write, the embedding and the PLE add included; the MTP head's drafts run unablated (the
+        // verify decides every token).
+        .ablation = true,
     };
     const s = &p.shell;
     s.* = .{
@@ -1024,7 +1034,9 @@ test "qwen4_exp config: the flat text pack parses with the family defaults and i
     try testing.expectEqual(@as(?u32, 20), c.gen_top_k);
     try testing.expect(!c.qwen_vision and !c.isFullLayer(0) and c.isFullLayer(1) and c.attnLayers() == 2);
     const p = facts(c);
-    try testing.expect(p.caps.batches_decode and p.caps.long_ctx and p.caps.moe and !p.caps.images and !p.caps.batch_per_slot_attn);
+    try testing.expect(p.caps.batches_decode and p.caps.long_ctx and p.caps.moe and !p.caps.images and !p.caps.batch_per_slot_attn and p.caps.ablation);
+    // The decision seam is a trunk capability, not a configured head: a selected adapter package supplies the head.
+    try testing.expect(p.caps.decision_trunk);
     try testing.expectEqual(@as(u32, 1), p.shell.eos_count);
     try testing.expectEqual(@as(f32, 1.0), p.spec.policy.draft_temperature);
 }

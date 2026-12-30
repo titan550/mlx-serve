@@ -225,6 +225,8 @@ test "submit: the engine's events land in the slot from its thread — prefilled
     var lm: LoadedModel = undefined;
     lm.engine = &s;
     lm.transformer = null;
+    lm.prefix_cache = null;
+    lm.config = null;
     lm.id = "org/gguf-model";
     var cfg: ModelConfig = .{};
     const slot = try Slot.init(testing.allocator, testing.io, &cfg, .{ .model = &lm, .prompt_ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 5 }, .dense);
