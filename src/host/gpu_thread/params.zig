@@ -259,8 +259,6 @@ pub const SubmitParams = struct {
     /// The request's LoRA adapter (`--lora-module` alias, `sdk/weights/lora.zig` `serverAdapterId`): the
     /// engine stamps it onto the plugin forward, and it keys the slot's cache variant. 0 = the base model.
     adapter_id: u64 = 0,
-    /// Base-namespace epoch captured when the router resolved this request's adapter identity.
-    adapter_base_epoch: ?u64 = null,
     /// The request named the model's `+glp` variant: steered with the vector its load armed (`abi.Forward.glp`).
     glp: bool = false,
     /// A spoken reply (the model's `SpeechFacts`); null = text only.

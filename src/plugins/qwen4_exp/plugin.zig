@@ -68,60 +68,56 @@ fn liveBytes(mp: *anyopaque) callconv(.c) u64 {
     return m.trunk.liveBytes();
 }
 
-/// A customization mechanism's axes: the space it changes, its scope, its lifecycle, its cache impact (derived from its
-/// targets) and whether it can share a batched tick. `BatchVerdict` reads `batching` instead of growing a per-mechanism arm.
-pub const Customization = struct {
-    space: enum { weights, activations } = .weights,
-    scope: enum { model, adapter, slot } = .adapter,
-    lifecycle: enum { attach, forward } = .attach,
-    cache_impact: enum { kv, state, none } = .none,
-    batching: enum { serial_only, batchable } = .batchable,
-};
-
-/// An adapter set's axes: a shared-expert or routed target is serial-only, an attention or hybrid projection touches
-/// cached K/V, and the head leaves it untouched.
-fn adapterCustomization(set: *const @import("trunk.zig").AdapterSet) Customization {
-    var c = customizationOf(set.refs);
-    // Folded sets and a fold that cleared shared refs are serial-only: the per-row path cannot read their merged triples.
-    if (set.folded != null or set.folded_shared_consumed) c.batching = .serial_only;
-    return c;
-}
-
-fn customizationOf(refs: []const @import("trunk.zig").LayerLora) Customization {
-    var c: Customization = .{};
-    for (refs) |row| {
+/// An adapter set is serial-only when it names a shared/routed expert target or is folded: the per-row path cannot
+/// read its merged triples.
+fn adapterSerialOnly(set: *const @import("trunk.zig").AdapterSet) bool {
+    if (set.folded != null or set.folded_shared_consumed) return true;
+    for (set.refs) |row| {
         if (row.shared_gate != null or row.shared_up != null or row.shared_down != null or
-            row.experts_gate_up != null or row.experts_down != null) c.batching = .serial_only;
-        if (row.lin_qkv != null or row.lin_z != null or row.lin_a != null or row.lin_b != null or row.lin_out != null) c.cache_impact = .state else if (row.q != null or row.k != null or row.v != null or row.o != null) c.cache_impact = .kv;
+            row.experts_gate_up != null or row.experts_down != null) return true;
     }
-    return c;
+    return false;
 }
 
-test "qwen4_exp customization: a shared or routed target is serial-only, attention touches KV, the head is neutral" {
+fn setHasLinearRefs(set: *const @import("trunk.zig").AdapterSet) bool {
+    for (set.refs) |row| {
+        if (row.lin_qkv != null or row.lin_z != null or row.lin_a != null or row.lin_b != null) return true;
+    }
+    return false;
+}
+
+fn trunkHasCombinedProj(trunk: *const @import("trunk.zig").Trunk) bool {
+    for (trunk.moe_layers) |lw| switch (lw.attn) {
+        .linear => |la| if (la.combined_proj) return true,
+        else => {},
+    };
+    return false;
+}
+
+test "qwen4_exp adapterSerialOnly: shared/routed targets and folded sets are serial-only" {
     const trunk_mod = @import("trunk.zig");
     var refs: [1]trunk_mod.LayerLora = [_]trunk_mod.LayerLora{.{}};
+    var set: trunk_mod.AdapterSet = undefined;
+    set.refs = &refs;
+    set.folded = null;
+    set.folded_shared_consumed = false;
     refs[0].shared_gate = lora.no_ref;
-    try std.testing.expect(customizationOf(&refs).batching == .serial_only);
+    try std.testing.expect(adapterSerialOnly(&set));
     refs[0].shared_gate = null;
     refs[0].experts_down = lora.no_ref;
-    try std.testing.expect(customizationOf(&refs).batching == .serial_only);
+    try std.testing.expect(adapterSerialOnly(&set));
     refs[0].experts_down = null;
     refs[0].q = lora.no_ref;
-    try std.testing.expect(customizationOf(&refs).batching == .batchable);
-    try std.testing.expect(customizationOf(&refs).cache_impact == .kv);
+    try std.testing.expect(!adapterSerialOnly(&set));
     refs[0].q = null;
-    // The head ref lives on the set, not the layer row: an adapter naming only the head leaves cached K/V untouched.
-    try std.testing.expect(customizationOf(&refs).cache_impact == .none);
     refs[0].lin_qkv = lora.no_ref;
-    try std.testing.expect(customizationOf(&refs).cache_impact == .state);
-    // A fold that consumed shared refs leaves the set serial-only even though the rows are cleared.
-    var set: trunk_mod.AdapterSet = undefined;
-    set.refs = &.{};
+    try std.testing.expect(!adapterSerialOnly(&set));
+    refs[0].lin_qkv = null;
     set.folded_shared_consumed = true;
-    try std.testing.expect(adapterCustomization(&set).batching == .serial_only);
+    try std.testing.expect(adapterSerialOnly(&set));
     set.folded_shared_consumed = false;
     set.folded = &.{};
-    try std.testing.expect(adapterCustomization(&set).batching == .serial_only);
+    try std.testing.expect(adapterSerialOnly(&set));
 }
 
 /// Runs on the inference thread, serialized with forwards: the armed set and the borrowed handles stay valid for the
@@ -139,6 +135,8 @@ fn adapterHead(mp: *anyopaque, adapter_id: u64, out: *abi.AdapterHeadRef) callco
         m.head_bt = r.bt;
         out.at = @ptrCast(&m.head_at);
         out.bt = @ptrCast(&m.head_bt);
+        out.scale = r.scale;
+        trunk.deactivateAdapter();
         return .ok;
     }
     // Nothing is borrowed: leave the trunk on the base head and clear any handle a previous call left behind.
@@ -514,8 +512,13 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     // The armed vector steers only a `+glp` request's forward; the engine's direct trunk calls carry plain rows.
     m.trunk.glp_on = f.steered();
     defer m.trunk.glp_on = false;
-    // A tensor-parallel peer's trunk carries no adapter sets: refuse rather than drop its expert deltas.
-    if (f.adapter_id != 0 and f.adapter_id != lora.FORCE_BASE_ID and m.trunk.tp != null)
+    // A tensor-parallel or pipeline peer's trunk carries no adapter sets: refuse rather than drop deltas.
+    var has_adapter = f.adapter_id != 0 and f.adapter_id != lora.FORCE_BASE_ID;
+    if (!has_adapter) for (f.rowAdapterIds().slice()) |id| if (id != 0 and id != lora.FORCE_BASE_ID) {
+        has_adapter = true;
+        break;
+    };
+    if (has_adapter and (m.trunk.tp != null or m.trunk.dist_peer != null))
         return Verdict.named(.failed, "AdapterNotSupported");
     _ = m.trunk.activateAdapter(f.adapter_id) catch |e| {
         log.err("[qwen4_exp] adapter {x} unavailable: {s}\n", .{ f.adapter_id, @errorName(e) });
@@ -526,7 +529,8 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     // prefill's final span arrives as decode. Decode ticks never count.
     const prompt_forward = f.mode == .prefill or
         (f.size >= @offsetOf(abi.Forward, "prefill") + @sizeOf(bool) and f.prefill);
-    if (prompt_forward) if (m.trunk.active_adapter) |set| {
+    const decision_capture = f.want_hidden or f.capture_layers.slice().len > 0;
+    if (prompt_forward and !decision_capture) if (m.trunk.active_adapter) |set| {
         set.uses += 1;
         set.window_uses += 1;
         // Fold only before a fresh single-slot prompt starts: a later chunk or restored prefix already holds KV.
@@ -544,6 +548,9 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
         };
         if (differs) {
             // The per-row path serves attention, hybrid and head targets: load each row's adapter and refuse one carrying more.
+            var pinned_ids: [MAX_BATCH_ROWS]u64 = undefined;
+            var pinned_n: usize = 0;
+            defer for (pinned_ids[0..pinned_n]) |pid| lora.unpinRuntimeAdapter(pid);
             for (m.trunk.row_adapter_ids) |id| {
                 if (id == 0 or id == lora.FORCE_BASE_ID) continue;
                 if (m.trunk.adapters.get(id) == null) {
@@ -553,12 +560,21 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
                         return Verdict.named(.failed, @errorName(e));
                     };
                 }
+                if (lora.pinRuntimeAdapter(id)) {
+                    if (pinned_n >= pinned_ids.len) {
+                        lora.unpinRuntimeAdapter(id);
+                        return Verdict.named(.failed, "TooManyRows");
+                    }
+                    pinned_ids[pinned_n] = id;
+                    pinned_n += 1;
+                }
                 const set = m.trunk.adapters.get(id) orelse return Verdict.named(.failed, "UnknownAdapter");
                 // A head delta serves per row too (`addRowHeadDelta`); the descriptor decides the rest: a serial-only
-                // mechanism (shared expert, routed experts) refuses the mixed group and the tick serializes it.
-                if (adapterCustomization(set).batching == .serial_only)
+                // mechanism (shared expert, routed experts) or a combined GDN projection refuses the mixed group.
+                if (adapterSerialOnly(set) or (trunkHasCombinedProj(&m.trunk) and setHasLinearRefs(set)))
                     return Verdict.refuse(.unsupported, "AdapterMixed");
             }
+            m.trunk.enforceAdapterCap() catch |e| return Verdict.named(.failed, @errorName(e));
         } else if (m.trunk.row_adapter_ids[0] != f.adapter_id and m.trunk.row_adapter_ids[0] != lora.FORCE_BASE_ID and m.trunk.row_adapter_ids[0] != 0) {
             // A uniform group naming an adapter the request did not activate would run unadapted: activate it instead.
             _ = m.trunk.activateAdapter(m.trunk.row_adapter_ids[0]) catch |e| return Verdict.named(.failed, @errorName(e));
@@ -785,10 +801,15 @@ fn runBatched(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
             made_hidden = n;
         }
     } else {
-        // The serial fallback runs each slot's own forward: the ablation table rides the trunk for every row.
+        // The serial fallback runs each slot's own forward: clear the per-row ids and activate each slot's adapter.
+        const row_ids = m.trunk.row_adapter_ids;
+        m.trunk.row_adapter_ids = &.{};
         m.trunk.ablation = if (abl) |*a| a else null;
         defer m.trunk.ablation = null;
         for (0..n) |i| {
+        const slot_id = if (row_ids.len > i) row_ids[i] else f.adapter_id;
+        _ = m.trunk.activateAdapter(slot_id) catch |e| return e;
+        defer m.trunk.deactivateAdapter();
         var id: i32 = @intCast(f.tokens.slice()[i]);
         const ids = mlx.mlx_array_new_data(&id, &[_]c_int{ 1, 1 }, 2, .int32);
         defer _ = mlx.mlx_array_free(ids);
@@ -832,7 +853,7 @@ fn runBatchedVerify(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !voi
     // or routed adapter takes the solo path. The explicit-base sentinel is the base trunk, so it keeps the arm.
     const lora_mod = @import("../../sdk/weights/lora.zig");
     if (f.adapter_id != 0 and f.adapter_id != lora_mod.FORCE_BASE_ID) {
-        const set = m.trunk.adapters.get(f.adapter_id) orelse return error.AdapterNotSupported;
+        const set = m.trunk.adapters.get(f.adapter_id) orelse return error.AdapterMixed;
         for (set.refs) |row| {
             // AdapterMixed falls back to the serial verify in the tick; a plain failure would fail the tick.
             if (row.shared_gate != null or row.shared_up != null or row.shared_down != null or

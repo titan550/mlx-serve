@@ -147,12 +147,8 @@ pub fn specTickMode(
     if (slot_enable_drafter and gen_has_dflash) return .dflash;
     if (slot_enable_mtp and gen_has_mtp) return .mtp;
     if (slot_enable_drafter and gen_has_drafter) return .drafter;
-    if (pldTick(slot_enable_pld, gen_pld_enabled)) return .pld;
+    if (slot_enable_pld and gen_pld_enabled) return .pld;
     return .regular;
-}
-
-fn pldTick(slot_enable_pld: bool, gen_pld_enabled: bool) bool {
-    return slot_enable_pld and gen_pld_enabled;
 }
 
 /// `specTickMode` for a slot and its generator.
@@ -455,4 +451,3 @@ test "specTickMode: every spec arm requires the GENERATOR's armed state, not the
     try testing.expectEqual(SpecTickMode.dspark, specTickMode(true, true, true, false, true, false, false, true));
     try testing.expectEqual(SpecTickMode.regular, specTickMode(false, false, false, false, true, false, false, false));
 }
-

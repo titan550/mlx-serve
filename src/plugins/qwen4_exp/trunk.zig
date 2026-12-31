@@ -128,13 +128,13 @@ pub const AdapterSet = struct {
     owned: std.ArrayList(mlx.mlx_array) = .empty,
     /// Measured resident bytes of this set (file tensors, owned transposes, lm_head refs), refreshed at attach.
     bytes: u64 = 0,
-    /// Requests this adapter served, the traffic detector's input: a hot adapter keeps its variant, a cold one evicts.
+    /// Prompt-forward spans this adapter served, the traffic detector's input: a hot adapter keeps its variant, a cold one evicts.
     uses: u64 = 0,
     /// The fold was refused once (ternary/dense base or a fold error): never retried on every activation.
     fold_refused: bool = false,
-    /// Requests since the last traffic report: the windowed rate the log prints, reset at each report.
+    /// Forward spans since the last traffic report: the windowed rate the log prints, reset at each report.
     window_uses: u64 = 0,
-    /// Merged attention projections when `MLX_SERVE_ADAPTER_FOLD` merged them at attach; null = unfolded.
+    /// Merged attention projections when `MLX_SERVE_ADAPTER_FOLD` merged them on hot activation; null = unfolded.
     folded: ?[]Folded = null,
     /// Merged shared-expert projections, keyed by the layer's MoE weights (a streamed pack stacks a copy).
     folded_shared: std.AutoHashMapUnmanaged(*const MoeMlpWeights, SharedFold) = .empty,
@@ -766,6 +766,9 @@ pub const Trunk = struct {
     pub fn foldIfHot(self: *Trunk, set: *AdapterSet) void {
         // Fold only when the requesting slot is the adapter's only holder: another slot decoding it would read stale KV.
         if (set.folded != null or set.fold_refused or set.pinned or lora.runtimeAdapterPinCount(set.id) > 1) return;
+        // Launch modules are not in the runtime registry: another slot may decode one, so never fold them here.
+        if (set.id == self.launch_id) return;
+        for (lora.launchModules()) |m| if (m.id == set.id) return;
         if (set.uses < FOLD_AFTER_USES or !env.on(.MLX_SERVE_ADAPTER_FOLD)) return;
         const before = set.bytes;
         const folded_opt = @import("lora.zig").foldAttention(self, set) catch |e| switch (e) {
@@ -777,12 +780,12 @@ pub const Trunk = struct {
             set.folded = folded;
             set.bytes = set.measureBytes();
             // A fold that releases owned transposes can shrink the bill: guard the unsigned subtraction.
-            if (set.bytes > before) _ = self.live_bytes.fetchAdd(set.bytes - before, .acq_rel);
+            if (set.bytes > before) _ = self.live_bytes.fetchAdd(set.bytes - before, .acq_rel) else if (set.bytes < before) _ = self.live_bytes.fetchSub(before - set.bytes, .acq_rel);
             // Folded bytes join the resident bill: the cap is enforced right after, not only on a new load.
             self.evictAdapters() catch |e| log.err("[adapter-traffic] fold eviction refused: {s}\n", .{@errorName(e)});
             // The adapter's KV entries from before the fold are stale: bump the epoch so they never match again.
             lora.bumpFoldEpoch(set.id);
-            log.info("[adapter-traffic] adapter {d}: folded after {d} requests ({d} bytes)\n", .{ set.id, set.uses, set.bytes });
+            log.info("[adapter-traffic] adapter {d}: folded after {d} forward spans ({d} bytes)\n", .{ set.id, set.uses, set.bytes });
         } else set.fold_refused = true;
     }
 
@@ -823,6 +826,11 @@ pub const Trunk = struct {
         self.lm_head_lora = self.launch_lm_head;
     }
 
+    /// Enforce the adapter count/byte caps after loading row sets outside activation.
+    pub fn enforceAdapterCap(self: *Trunk) !void {
+        try self.evictAdapters();
+    }
+
     /// Keep at most `MAX_LOADED_ADAPTERS` runtime sets resident (launch adapters and modules are pinned); an
     /// evicted runtime adapter reloads from the registry on its next request.
     fn evictAdapters(self: *Trunk) !void {
@@ -835,8 +843,8 @@ pub const Trunk = struct {
                 launch_module = true;
                 break;
             };
-            // Pinned sets are in use by live slots: the registry bounds them, the caps bound idle ones.
-            if (!launch_module and s.*.id != self.launch_id and !s.*.pinned and !lora.runtimeAdapterPinned(s.*.id)) {
+            // Runtime sets pinned by live slots count toward the cap but are never evicted; launch sets and modules are excluded.
+            if (!launch_module and s.*.id != self.launch_id) {
                 runtime_sets += 1;
                 runtime_bytes += s.*.bytes;
             }
@@ -860,13 +868,13 @@ pub const Trunk = struct {
                     victim = e.key_ptr.*;
                 }
             }
-            const id = victim orelse break;
+            const id = victim orelse return error.TooManyAdapters;
             const removed = self.adapters.fetchRemove(id) orelse return error.TooManyAdapters;
             const freed = removed.value.bytes;
             // Shared-KV entries belong to the base namespace and outlive the adapter's weights: the helper moves the
             // base epoch only when a shared or reuse-stale request could have put entries under it.
             lora.evictAdapterEpoch(id);
-            if (!removed.value.pinned) _ = self.live_bytes.fetchSub(freed, .acq_rel);
+            _ = self.live_bytes.fetchSub(freed, .acq_rel);
             removed.value.deinit(self.allocator);
             self.allocator.destroy(removed.value);
             runtime_sets -= 1;
@@ -1046,6 +1054,7 @@ test "trunk adapters: the runtime cap excludes launch modules, evicts the oldest
     t.active_adapter = null;
     t.lm_head_lora = lora.no_ref;
     t.launch_lm_head = lora.no_ref;
+    t.launch_id = 0;
     t.live_bytes = .init(0);
     t.allocator = a;
     defer {
@@ -1073,7 +1082,7 @@ test "trunk adapters: the runtime cap excludes launch modules, evicts the oldest
     const extra = try a.create(AdapterSet);
     extra.* = .{ .id = 10, .last_use = 10, .bytes = 100, .pinned = true };
     try t.registerAdapter(extra);
-    try t.evictAdapters();
+    try testing.expectError(error.TooManyAdapters, t.evictAdapters());
     try testing.expectEqual(MAX_LOADED_ADAPTERS + 1, t.adapters.count());
 }
 
@@ -1086,6 +1095,7 @@ test "trunk adapters: the byte budget evicts the oldest expert-heavy set" {
     t.active_adapter = null;
     t.lm_head_lora = lora.no_ref;
     t.launch_lm_head = lora.no_ref;
+    t.launch_id = 0;
     t.live_bytes = .init(0);
     t.allocator = a;
     defer {

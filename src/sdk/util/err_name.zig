@@ -15,6 +15,9 @@ pub fn isAdapterError(name: []const u8) bool {
         "LoraShape",           "LoraUnmatched",     "TooManyAdapters",    "UnknownAdapter",
         "AdapterStale",
         "AdapterHeadNotSupported", "KvReuseStaleHybrid", "AblationMixedSeq",
+        "LokrUnsupported", "AblationAcrossCluster", "AblationSlots", "AblationWidth",
+        "AblationShape", "AblationDtype", "TooManyRows", "DecisionTrunkMissing",
+        "DecisionCaptureMissing", "PrefillHeldForMemory",
     }) |n| {
         if (std.mem.eql(u8, name, n)) return true;
     }
@@ -39,6 +42,16 @@ pub const Known = error{
     AdapterHeadNotSupported,
     KvReuseStaleHybrid,
     AblationMixedSeq,
+    LokrUnsupported,
+    AblationAcrossCluster,
+    AblationSlots,
+    AblationWidth,
+    AblationShape,
+    AblationDtype,
+    TooManyRows,
+    DecisionTrunkMissing,
+    DecisionCaptureMissing,
+    PrefillHeldForMemory,
     EmptyPrompt,
     EngineBusy,
     EngineUnsupported,
@@ -112,7 +125,9 @@ test "err_name: the adapter block Known leads with is exactly what isAdapterErro
         "BadQuantizedAdapter",         "EmptyAdapter",  "IncompleteAdapter",   "LokrFusedSource",
         "UnknownAdapterModule",        "LoraShape",     "LoraUnmatched",       "TooManyAdapters",
         "UnknownAdapter",              "AdapterStale",  "AdapterHeadNotSupported", "KvReuseStaleHybrid",
-        "AblationMixedSeq",
+        "AblationMixedSeq", "LokrUnsupported", "AblationAcrossCluster", "AblationSlots",
+        "AblationWidth", "AblationShape", "AblationDtype", "TooManyRows",
+        "DecisionTrunkMissing", "DecisionCaptureMissing", "PrefillHeldForMemory",
     };
     const known = @typeInfo(Known).error_set.error_names.?;
     // The two lists must agree both ways: a name added to one and not the other silently breaks the 400/503

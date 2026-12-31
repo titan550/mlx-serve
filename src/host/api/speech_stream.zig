@@ -81,7 +81,6 @@ pub fn handle(
         .priority = stream.priority,
         .ablation = stream.ablation,
         .adapter_id = stream.adapter_id,
-        .adapter_base_epoch = stream.adapter_base_epoch,
         // The request's header opts in (LOSSY); Slot.init reads the model's own setting beside it.
         .kv_reuse_stale_request = stream.cache_reuse_stale,
         .cache_shared = stream.cache_namespace,

@@ -33,7 +33,11 @@ fn ensureRuntime(trunk: *Trunk, id: u64) anyerror!void {
     if (lora.runtimeIdExists(id)) return error.AdapterStale;
     for (lora.launchModules()) |m| {
         if (m.id != id) continue;
-        if (!m.fingerprint.eql(lora.currentAdapterFingerprint(m.path, m.manifest_hash))) return error.AdapterStale;
+        const fresh = lora.packageAwareFingerprint(m.path, m.manifest_hash) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.BadAdapterManifest => return error.AdapterStale,
+        };
+        if (!m.fingerprint.eql(fresh)) return error.AdapterStale;
         try checkAdapterMemory(m.path);
         const at = try lora.LaunchAttach.openSpec(m.path, m.scale, .qwen4_exp, .bfloat16, trunk.s);
         try addSet(trunk, id, at, null);
@@ -120,7 +124,6 @@ fn addSet(trunk: *Trunk, id: u64, at: lora.LaunchAttach, launch_dir: ?[]const u8
         try att.finish(dir);
     } else if (att.taken != att.ad.file.entries.len) return error.LoraUnmatched;
     set.bytes = set.measureBytes();
-    if (set.folded != null) log.info("[fold] adapter {d}: merged targets, {d} bytes\n", .{ id, set.bytes });
     try trunk.registerAdapter(set);
     if (launch_dir != null) trunk.launch_id = id;
     if (launch_dir != null and !has_trunk) {
@@ -258,6 +261,17 @@ pub fn foldAttention(trunk: *Trunk, set: *trunk_mod.AdapterSet) !?[]trunk_mod.Fo
             .dense => {},
         }
     }
+    // The per-layer `by_mw` copies must drop the same shared refs the folded triples replace.
+    var bit = set.by_mw.iterator();
+    while (bit.next()) |entry| {
+        if (set.folded_shared.get(entry.key_ptr.*)) |f| {
+            if (f.gu != null) {
+                entry.value_ptr.shared_gate = null;
+                entry.value_ptr.shared_up = null;
+            }
+            if (f.down != null) entry.value_ptr.shared_down = null;
+        }
+    }
     return folded;
 }
 
@@ -269,8 +283,12 @@ fn isZeroDelta(s: mlx.mlx_stream, delta: mlx.mlx_array) !bool {
     var mx = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(mx);
     try mlx.check(mlx.mlx_max(&mx, absd, false, s));
-    try mlx.check(mlx.mlx_array_eval(mx));
-    return mlx.mlx_array_data_float32(mx).?[0] == 0;
+    var mx32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(mx32);
+    try mlx.check(mlx.mlx_astype(&mx32, mx, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(mx32));
+    const ptr = mlx.mlx_array_data_float32(mx32) orelse return false;
+    return ptr[0] == 0;
 }
 
 /// `base` + `scale * btᵀ @ atᵀ`, requantized on the base's own grid; the delta is rounded, so the fold is LOSSY.
@@ -336,6 +354,7 @@ fn deltaOf(s: mlx.mlx_stream, ref: *const lora.Ref) !mlx.mlx_array {
 fn foldJoined(trunk: *Trunk, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, refs: []const *const lora.Ref) !?trunk_mod.QuantTriple {
     if (trunk.ternary_2bit or sc.ctx == null) return null;
     const qp = trunk.quantParamsHinted(w, sc, @intCast(mlx.getShape(refs[0].at)[0]));
+    if (qp.mode != .affine and !qp.mode.isFp4()) return null;
     const gs = mlx.mlx_optional_int.some(@intCast(qp.group_size));
     const bits = mlx.mlx_optional_int.some(@intCast(qp.bits));
     var dq = mlx.mlx_array_new();
@@ -467,9 +486,12 @@ test "lora fold: a merged triple is base + scale*btᵀ@atᵀ on the base's grid"
 fn refAt(trunk: *Trunk, at: *lora.LaunchAttach, owned: *std.ArrayList(mlx.mlx_array), i: usize, name: []const u8) !?lora.Ref {
     const cfg = &trunk.config;
     const hidden: c_int = @intCast(cfg.hidden_size);
+    var mbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const module = try std.fmt.bufPrint(&mbuf, "layers.{d}.{s}", .{ i, name });
+    // A module the adapter does not name is absent, not a kind mismatch: check the file before the layer kind.
+    if (at.ad.file.find(module) == null) return null;
     // Shared/routed-expert modules exist only on a MoE layer; on a dense pack they are unmatched, not dropped.
     if (std.mem.startsWith(u8, name, "mlp.experts.") or std.mem.startsWith(u8, name, "mlp.shared_expert.")) {
-        // A dense pack has no such module: unmatched (an error), never silently dropped.
         if (trunk.moe_layers[i].mlp != .moe) return error.UnknownAdapterModule;
     }
     if (std.mem.startsWith(u8, name, "mlp.experts.")) {
@@ -479,10 +501,6 @@ fn refAt(trunk: *Trunk, at: *lora.LaunchAttach, owned: *std.ArrayList(mlx.mlx_ar
         }
         return at.refStacked(i, name, inter, hidden, @intCast(cfg.num_experts), owned, trunk.allocator);
     }
-    // A module the adapter does not name is absent, not a kind mismatch: check the file before the layer kind.
-    var mbuf: [std.fs.max_path_bytes]u8 = undefined;
-    const module = try std.fmt.bufPrint(&mbuf, "layers.{d}.{s}", .{ i, name });
-    if (at.ad.file.find(module) == null) return null;
     // Mismatch policy: a module the adapter does not name is ABSENT (null); a module naming the other attention kind,
     // or a shared/expert module on a dense pack, is UNMATCHED (an error), so a wrong-target adapter fails by name.
     if (std.mem.startsWith(u8, name, "self_attn.")) {

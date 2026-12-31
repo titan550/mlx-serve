@@ -598,7 +598,6 @@ test "commitModuleDecodeEnd: preserves whole snapshots across Phase 2 stop, DSpa
     var sch: Scheduler = undefined;
     sch.allocator = testing.allocator;
     var slot: Slot = undefined;
-    slot.cache_namespace = 0;
     slot.full_prompt = &prompt;
     slot.vision_embeddings = null;
     slot.media = &.{};
@@ -898,7 +897,6 @@ test "commitSlotIfApplicable: settles pending mtp_hist_stash for tail_hidden and
             slot.media = &.{};
             slot.cache_key = 1;
             slot.session = 1;
-            slot.cache_namespace = 0;
             slot.cache = trunk_kv;
             slot.legacy_gen = gen;
             defer {
@@ -943,17 +941,20 @@ test "commitSlotEligible accepts adapter slots; adapterNamespace resolves per ar
     slot.was_pad_only = false;
     slot.adapter_shared_kv = false;
     slot.adapter_reuse_stale = false;
+    slot.adapter_base_namespace = false;
     slot.ctx.adapter_id = 7;
-    slot.cache_namespace = lora.mixAdapterEpoch(7, lora.adapterCacheEpoch(7));
+    slot.adapter_ident = lora.mixAdapterEpoch(7, lora.adapterCacheEpoch(7));
     try testing.expect(commitSlotEligible(&slot));
     try testing.expectEqual(lora.mixAdapterEpoch(7, lora.adapterCacheEpoch(7)), slot.adapterNamespace());
     slot.ctx.adapter_id = 0;
-    slot.cache_namespace = lora.adapterCacheEpoch(0);
+    slot.adapter_base_namespace = true;
+    slot.adapter_ident = 0;
     try testing.expect(commitSlotEligible(&slot));
     try testing.expectEqual(lora.adapterCacheEpoch(0), slot.adapterNamespace());
     slot.ctx.adapter_id = 7;
     slot.adapter_shared_kv = true;
-    slot.cache_namespace = lora.adapterCacheEpoch(0);
+    slot.adapter_base_namespace = true;
+    slot.adapter_ident = 0;
     try testing.expect(commitSlotEligible(&slot));
     try testing.expectEqual(lora.adapterCacheEpoch(0), slot.adapterNamespace());
 }

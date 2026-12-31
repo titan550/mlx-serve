@@ -37,6 +37,7 @@ fn readDirection(a: std.mem.Allocator, bytes: []const u8, hidden: u32) TensorErr
     const header = bytes[8..][0..@intCast(hlen)];
     const data = bytes[8 + @as(usize, @intCast(hlen)) ..];
     const parsed = std.json.parseFromSlice(std.json.Value, a, header, .{}) catch return error.Malformed;
+    defer parsed.deinit();
     if (parsed.value != .object) return error.Malformed;
     const t = parsed.value.object.get("direction") orelse return error.Malformed;
     if (t != .object) return error.Malformed;
@@ -163,6 +164,7 @@ fn directionHidden(a: std.mem.Allocator, bytes: []const u8) TensorError!u32 {
     if (hlen > bytes.len - 8) return error.Malformed;
     const header = bytes[8..][0..@intCast(hlen)];
     const parsed = std.json.parseFromSlice(std.json.Value, a, header, .{}) catch return error.Malformed;
+    defer parsed.deinit();
     if (parsed.value != .object) return error.Malformed;
     const t = parsed.value.object.get("direction") orelse return error.Malformed;
     if (t != .object) return error.Malformed;
@@ -340,6 +342,8 @@ test "applyPackageAdapter: pin, capability, direction, ceiling, strength 0 and h
     var lm: LoadedModel = undefined;
     lm.path = root;
     lm.config = &cfg;
+    lm.config_digest_state = .init(0);
+    lm.effective_config_digest_state = .init(0);
     var conn: Conn = undefined;
     conn.ablation = null;
     conn.ablation_header_len = 0;

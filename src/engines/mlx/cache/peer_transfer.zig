@@ -567,7 +567,7 @@ fn importKv(
 
     // Peer transfer is a base-model channel: adapters never cross peers, so the entry
     // lands in the base namespace whatever adapter the importing slot runs.
-    const committed = hc.commitWithMediaState(&dec.cache, env.ids, env.has_tools, &.{}, env.cache_key, 0, dec.checkpoints, null, null, n, null);
+    const committed = hc.commitWithMediaState(&dec.cache, env.ids, env.has_tools, &.{}, env.cache_key, lora_stack.adapterCacheEpoch(0), dec.checkpoints, null, null, n, null);
     hc.tagSession(env.ids, env.session);
     publishHotCacheResidency(sch);
     const t_commit = io_util.nowUsMonotonic(sch.io);

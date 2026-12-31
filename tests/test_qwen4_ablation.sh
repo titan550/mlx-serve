@@ -14,6 +14,7 @@ LOG=""
 URL="http://127.0.0.1:$PORT"
 [ -n "$MODEL" ] && [ -f "$MODEL/config.json" ] || { echo "SKIP: no Flash Next pack (QWEN4_MODEL)"; exit 0; }
 # A fresh scratch dir per run: a fixed path lets two concurrent runs on one port delete each other's adapters.
+mkdir -p "$HOME/claude-tmp"
 WORK=$(mktemp -d "$HOME/claude-tmp/qwen4-ablation.XXXXXX")
 LOG="$WORK/server.log"
 pass=0; fail=0
@@ -71,5 +72,6 @@ check "strength 0 is the stock answer" '[ "$(text zero)" = "$(text stock)" ]'
 check "strength 1 changes the answer" '[ "$(text one)" != "$(text stock)" ]'
 check "the package ablation ran" 'grep -q "\\[ablation\\] profile=rand strength=1.000" "$LOG"'
 check "the projection rode the hyper-connection read" 'grep -q "directional ablation folded into the hyper-connection read" "$LOG"'
+check "the two-launch hyper-connection read engaged" 'grep -q "two-launch hyper-connection read engaged" "$LOG"'
 echo "test_qwen4_ablation: $pass passed, $fail failed"
 [ "$fail" = 0 ]

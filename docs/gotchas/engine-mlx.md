@@ -1982,8 +1982,8 @@ applies its expert shard` (groups of two, four and eight, before and after shard
 ## A grouped prefill row's capture targets are armed before the joint forward
 
 A batched decision prefill set `capture_final_all` only in `runPrefill`, after the group's joint forward had
-already run. `Row.take` filled `capture_hidden`/`capture_hidden_all` but not the final capture, so
-`decisionCapture` returned null and every merged batch fell back to serial prefills. Arm every capture target
-(`capture_hidden`, `capture_hidden_all`, `capture_final_all`) on the slot before the group forward, and let
-`Row.take` hand the span captures to the caller's own targets. Guard: `appendOrSet` tests; the N=3 batched-prefill
-arm asserts the group engages and the server stays healthy (spec off there, so it does not exercise a spec tail).
+already run. `runDecisionPrefillBatch` arms `capture_final_all` on the slots before `Group.forwardWith`, which
+sets `capture_hidden`/`capture_hidden_all` per row; `Row.take` hands the span captures to the caller's own
+targets. Without the slot arm, `decisionCapture` returned null and every merged batch fell back to serial
+prefills. Guard: `appendOrSet` tests; the N=3 batched-prefill arm asserts the group engages and the server stays
+healthy (spec off there, so it does not exercise a spec tail).

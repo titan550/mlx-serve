@@ -26,8 +26,6 @@ pub const DecisionPrompt = struct {
     out: *mlx.mlx_array,
     /// Request-level adapter id (`0` = base trunk; launch or runtime registry id otherwise).
     adapter_id: u64 = 0,
-    /// Base-namespace epoch captured when the adapter identity was resolved.
-    adapter_base_epoch: ?u64 = null,
 };
 
 /// Engine-owned tensors a decision score needs, without opening the engine's Transformer.
@@ -42,6 +40,7 @@ pub const DecisionTarget = struct {
 pub const DecisionAdapterHead = struct {
     at: mlx.mlx_array = .{ .ctx = null },
     bt: mlx.mlx_array = .{ .ctx = null },
+    scale: f32 = 1.0,
 };
 
 pub const Api = struct {

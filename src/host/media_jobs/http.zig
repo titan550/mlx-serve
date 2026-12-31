@@ -76,7 +76,6 @@ const DecisionJob = struct {
     scheduler: *Scheduler,
     /// Request-level adapter id (launch adapter by default, 0 when none; runtime registry id for a request lora).
     adapter_id: u64 = 0,
-    adapter_base_epoch: ?u64 = null,
     /// The resolved decision head's directory and format (a package/launch head or the model-level head).
     head_dir: []const u8,
     head_format: ?[]const u8 = null,
@@ -134,7 +133,7 @@ const DecisionHeadCache = struct {
     model: ?*model_registry_mod.LoadedModel = null,
     hidden: u32 = 0,
     stream_ctx: ?*anyopaque = null,
-    /// The head files' (mtime, size) key: an unchanged key reuses the loaded head.
+    /// The head files' content-hash key (cached by stat): an unchanged key reuses the loaded head.
     stamp_key: u64 = 0,
     load_generation: u64 = 0,
     bytes: u64 = 0,
@@ -147,11 +146,12 @@ var head_clock: u64 = 0;
 
 /// A cold head's config parse, cached per model generation: static per model, so a cold request does not
 /// re-read `joint_head_config.json` on the connection thread.
-const HeadBillCache = struct { model: ?*const model_registry_mod.LoadedModel = null, generation: u64 = 0, dir_hash: u64 = 0, stamp_key: u64 = 0, bill: HeadBill = .{} };
+const HeadBillCache = struct { model: ?*const model_registry_mod.LoadedModel = null, generation: u64 = 0, dir_hash: u64 = 0, stamp_key: u64 = 0, bill: HeadBill = .{}, last_use: u64 = 0 };
 var head_bill_mu: std.Io.Mutex = .init;
 var head_bills: [HEAD_CACHE_SLOTS]HeadBillCache = @splat(.{});
+var head_lru_clock: u64 = 0;
 
-/// The head files' (mtime, size) stamp (the SDK owns it; the engine re-stats it at run).
+/// The head files' content hash (cached by stat; the SDK owns it, the engine re-checks it at run).
 fn headStampKey(io: std.Io, dir: []const u8) u64 {
     return decision_trunk.headStampKey(io, dir);
 }
@@ -232,12 +232,18 @@ fn acquireDecisionHead(lm: *model_registry_mod.LoadedModel, dir: []const u8, hid
             };
         }
     }
-    // The requested dir's slot is re-stat'd (its own files changed -> free); another dir's live slot
-    // stays warm for the LRU pick and is re-stat'd when it is requested, so alternating model-level and
-    // adapter heads neither thrash the cache nor pay two stats for every other slot per request.
+    // The requested dir's slot is re-checked by stamp (its own files changed -> free); another dir's live slot
+    // stays warm for the LRU pick and is re-checked when it is requested, so alternating model-level and
+    // adapter heads neither thrash the cache nor pay two checks for every other slot per request.
     var freed_stale = false;
     for (&head_caches) |*c| {
-        if (!c.has or c.model != lm or c.load_generation != lm.load_generation) continue;
+        if (!c.has) continue;
+        if (c.model == lm and c.load_generation != lm.load_generation) {
+            freeHeadSlot(c);
+            freed_stale = true;
+            continue;
+        }
+        if (c.model != lm) continue;
         const stale = if (c.dir) |d| std.mem.eql(u8, d, dir) and headStampKey(io, d) != c.stamp_key else true;
         if (stale) {
             freeHeadSlot(c);
@@ -336,7 +342,7 @@ fn finishDecisionJob(job: *DecisionJob, head: *const decision_trunk.LoadedHead, 
         }
         return;
     }
-    const adapter: ?decision_trunk.AdapterHead = if (adapter_head.at.ctx != null) .{ .at = adapter_head.at, .bt = adapter_head.bt } else null;
+    const adapter: ?decision_trunk.AdapterHead = if (adapter_head.at.ctx != null) .{ .at = adapter_head.at, .bt = adapter_head.bt, .scale = adapter_head.scale } else null;
     const probs = decision_trunk.scoreHidden(job.allocator, job.target.stream, &head.weights, head.config, head.gelu, job.enc, job.qs.qs, hidden, job.target.lm_head_w, job.target.lm_head_s, job.target.lm_head_b, job.cfg, @intCast(job.cfg.hidden_size), adapter) catch {
         sendErrorResponse(job.allocator, job.conn, "500 Internal Server Error", "internal_error", "Decision score failed.", 500) catch {};
         return;
@@ -411,11 +417,15 @@ fn runDecisionJobs(jobs: []const *DecisionJob) void {
         if (h.ctx != null) _ = mlx.mlx_array_free(h);
     };
     var prompts: [max_jobs]mlx_engine.DecisionPrompt = undefined;
-    for (jobs, 0..) |j, k| prompts[k] = .{ .ids = j.enc.ids, .out = &hiddens[k], .adapter_id = j.adapter_id, .adapter_base_epoch = j.adapter_base_epoch };
+    for (jobs, 0..) |j, k| prompts[k] = .{ .ids = j.enc.ids, .out = &hiddens[k], .adapter_id = j.adapter_id };
     var failure: ?[]const u8 = null;
     if (mlx_engine.api().run_decision_prefills(first.scheduler, prompts[0..jobs.len], first.cfg, first.lm)) |name| {
         failure = name;
-        log.warn("[decision] batched pass of {d} failed ({s}); retrying each request alone\n", .{ jobs.len, name });
+        if (jobs.len > 1) {
+            log.warn("[decision] batched pass of {d} failed ({s}); retrying each request alone\n", .{ jobs.len, name });
+        } else {
+            log.warn("[decision] prefill failed ({s})\n", .{name});
+        }
     } else {
         for (jobs, 0..) |j, k| finishDecisionJob(j, head, hiddens[k]);
         return;
@@ -436,7 +446,7 @@ fn runDecisionJobs(jobs: []const *DecisionJob) void {
             _ = mlx.mlx_array_free(hiddens[k]);
             hiddens[k] = mlx.mlx_array_new();
         }
-        const one = [_]mlx_engine.DecisionPrompt{.{ .ids = j.enc.ids, .out = &hiddens[k], .adapter_id = j.adapter_id, .adapter_base_epoch = j.adapter_base_epoch }};
+        const one = [_]mlx_engine.DecisionPrompt{.{ .ids = j.enc.ids, .out = &hiddens[k], .adapter_id = j.adapter_id }};
         if (mlx_engine.api().run_decision_prefills(j.scheduler, &one, j.cfg, j.lm)) |name| {
             sendDecisionPrefillFailure(j, name);
             continue;
@@ -452,12 +462,20 @@ fn sendDecisionPrefillFailure(j: *DecisionJob, name: []const u8) void {
         std.mem.eql(u8, name, "InsufficientMemory") or std.mem.eql(u8, name, "TooManyAdapters");
     const overflow = std.mem.eql(u8, name, "PromptPastServedContext");
     const no_fit = std.mem.eql(u8, name, "PrefillDoesNotFit");
-    const adapter_err = @import("../../sdk/util/err_name.zig").isAdapterError(name);
+    const decision_err = std.mem.eql(u8, name, "DecisionCaptureMissing") or std.mem.eql(u8, name, "DecisionTrunkMissing") or
+        std.mem.eql(u8, name, "TooManyRows") or std.mem.eql(u8, name, "AblationSlots") or std.mem.eql(u8, name, "AblationWidth") or
+        std.mem.eql(u8, name, "AblationShape") or std.mem.eql(u8, name, "AblationDtype") or std.mem.eql(u8, name, "AblationAcrossCluster") or
+        std.mem.eql(u8, name, "AblationMixedSeq") or std.mem.eql(u8, name, "KvReuseStaleHybrid");
+    const adapter_err = @import("../../sdk/util/err_name.zig").isAdapterError(name) and !decision_err;
     if (held) {
         sendErrorResponse(j.allocator, j.conn, "503 Service Unavailable", "service_unavailable", "Decision prefill is temporarily unavailable; retry when memory is free.", 503) catch {};
     } else if (overflow or no_fit) {
         const msg = if (overflow) "The decision prompt exceeds the served context." else "The decision prefill does not fit this machine's memory.";
         sendErrorResponse(j.allocator, j.conn, "400 Bad Request", "invalid_request_error", msg, 400) catch {};
+    } else if (std.mem.eql(u8, name, "DecisionCaptureMissing")) {
+        sendErrorResponse(j.allocator, j.conn, "500 Internal Server Error", "internal_error", "Decision capture missing.", 500) catch {};
+    } else if (decision_err) {
+        sendErrorResponse(j.allocator, j.conn, "400 Bad Request", "invalid_request_error", "Invalid decision or ablation request.", 400) catch {};
     } else if (adapter_err) {
         sendErrorResponse(j.allocator, j.conn, "400 Bad Request", "invalid_request_error", "The LoRA adapter could not be loaded or does not match this model.", 400) catch {};
     } else {
@@ -577,24 +595,28 @@ fn decisionHeadConfig(lm: *model_registry_mod.LoadedModel, dir: []const u8, dir_
     // A cold head's config is static per (model, head dir, stamp): cache the parse so every request does not re-read the file.
     head_bill_mu.lockUncancelable(io);
     defer head_bill_mu.unlock(io);
-    for (&head_bills) |*c| if (c.model == lm and c.generation == lm.load_generation and c.dir_hash == dir_hash and c.stamp_key == stamp_key) return c.bill;
+    head_lru_clock +%= 1;
+    for (&head_bills) |*c| if (c.model == lm and c.generation == lm.load_generation and c.dir_hash == dir_hash and c.stamp_key == stamp_key) {
+        c.last_use = head_lru_clock;
+        return c.bill;
+    };
     const out = computeHeadBill(lm, dir);
     if (out.heads != 0 or out.width != 0 or out.lm_prior) {
-        // Prefer a null slot, else reclaim the oldest generation: a stale entry must never clog the array,
-        // or a full cache of superseded generations disables it and every cold request re-parses.
+        // Prefer a null slot, else reclaim the least recently used entry: a stale entry must never clog the array,
+        // or a full cache of superseded entries disables it and every cold request re-parses.
         var slot: usize = 0;
-        var oldest_gen: u64 = std.math.maxInt(u64);
+        var oldest_use: u64 = std.math.maxInt(u64);
         for (head_bills, 0..) |c, i| {
             if (c.model == null) {
                 slot = i;
                 break;
             }
-            if (c.generation < oldest_gen) {
-                oldest_gen = c.generation;
+            if (c.last_use < oldest_use) {
+                oldest_use = c.last_use;
                 slot = i;
             }
         }
-        head_bills[slot] = .{ .model = lm, .generation = lm.load_generation, .dir_hash = dir_hash, .stamp_key = stamp_key, .bill = out };
+        head_bills[slot] = .{ .model = lm, .generation = lm.load_generation, .dir_hash = dir_hash, .stamp_key = stamp_key, .bill = out, .last_use = head_lru_clock };
     }
     return out;
 }
@@ -604,13 +626,13 @@ fn computeHeadBill(lm: *model_registry_mod.LoadedModel, dir: []const u8) HeadBil
     const path = std.fmt.allocPrint(std.heap.c_allocator, "{s}/joint_head_config.json", .{dir}) catch return out;
     defer std.heap.c_allocator.free(path);
     const io = std.Io.Threaded.global_single_threaded.io();
-    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, std.heap.c_allocator, .limited(65536)) catch return out;
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, std.heap.c_allocator, .limited(256 << 10)) catch return out;
     defer std.heap.c_allocator.free(bytes);
-    const Raw = struct { format: []const u8 = formats.head_format_default, width: ?c_int = null, heads: u32 = 8, routing_layers: ?u32 = null, layers: ?u32 = null };
+    const Raw = struct { format: ?[]const u8 = formats.head_format_default, width: ?c_int = null, heads: u32 = 8, routing_layers: ?u32 = null, layers: ?u32 = null };
     const parsed = std.json.parseFromSlice(Raw, std.heap.c_allocator, bytes, .{ .ignore_unknown_fields = true }) catch return out;
     defer parsed.deinit();
     // An unrecognized format is not joint_schema: bill the conservative joint default and let the load refuse it.
-    const fmt = formatKey(parsed.value.format);
+    const fmt = formatKey(parsed.value.format orelse formats.head_format_default);
     if (!std.mem.eql(u8, fmt, formats.lm_prior) and !std.mem.eql(u8, fmt, formats.head_format_default)) {
         out.heads = @max(@min(parsed.value.heads, 64), 1);
         out.layers = @max(@min(parsed.value.layers orelse 1, 64), 1);
@@ -650,7 +672,7 @@ fn computeHeadBill(lm: *model_registry_mod.LoadedModel, dir: []const u8) HeadBil
 const HeadPresence = enum { absent, malformed, unreadable, present };
 
 /// A head's presence, cached per (dir hash, stamp): a warm head does not re-read its config per request.
-const HeadPresenceCache = struct { dir_hash: u64 = 0, stamp_key: u64 = 0, presence: HeadPresence = .absent };
+const HeadPresenceCache = struct { dir_hash: u64 = 0, stamp_key: u64 = 0, presence: HeadPresence = .absent, last_use: u64 = 0 };
 var presence_cache: [HEAD_CACHE_SLOTS]HeadPresenceCache = @splat(.{});
 
 /// Whether the selected head resolves: the "no decision head" 400 must win over a request field
@@ -662,14 +684,25 @@ fn headPresence(dir: []const u8) HeadPresence {
     const stamp = headStampKey(io, dir);
     head_bill_mu.lockUncancelable(io);
     defer head_bill_mu.unlock(io);
-    for (&presence_cache) |*c| if (c.dir_hash == dh and c.stamp_key == stamp) return c.presence;
+    head_lru_clock +%= 1;
+    for (&presence_cache) |*c| if (c.dir_hash == dh and c.stamp_key == stamp) {
+        c.last_use = head_lru_clock;
+        return c.presence;
+    };
     const out = readHeadPresence(dir);
     var slot: usize = 0;
-    for (presence_cache, 0..) |c, i| if (c.dir_hash == 0) {
-        slot = i;
-        break;
-    };
-    presence_cache[slot] = .{ .dir_hash = dh, .stamp_key = stamp, .presence = out };
+    var oldest_use: u64 = std.math.maxInt(u64);
+    for (presence_cache, 0..) |c, i| {
+        if (c.dir_hash == 0) {
+            slot = i;
+            break;
+        }
+        if (c.last_use < oldest_use) {
+            oldest_use = c.last_use;
+            slot = i;
+        }
+    }
+    presence_cache[slot] = .{ .dir_hash = dh, .stamp_key = stamp, .presence = out, .last_use = head_lru_clock };
     return out;
 }
 
@@ -678,7 +711,7 @@ fn readHeadPresence(dir: []const u8) HeadPresence {
     const a = std.heap.c_allocator;
     const cfg_path = std.fmt.allocPrint(a, "{s}/joint_head_config.json", .{dir}) catch return .unreadable;
     defer a.free(cfg_path);
-    const bytes = std.Io.Dir.cwd().readFileAlloc(io, cfg_path, a, .limited(65536)) catch |err| switch (err) {
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, cfg_path, a, .limited(256 << 10)) catch |err| switch (err) {
         error.FileNotFound => return .absent,
         else => return .unreadable,
     };
@@ -861,7 +894,6 @@ pub fn handleGen(allocator: std.mem.Allocator, stream: *Conn, body: []const u8, 
             .target = target,
             .scheduler = scheduler,
             .adapter_id = adapter_id,
-            .adapter_base_epoch = stream.adapter_base_epoch,
             .head_dir = head_dir,
             .head_format = head_format,
             .head_origin = head_origin,
@@ -875,9 +907,19 @@ pub fn handleGen(allocator: std.mem.Allocator, stream: *Conn, body: []const u8, 
         const head_file_bytes = headFileBytes(head_dir);
         const head_bytes: u64 = if (headResidentWidth(lm, dir_hash, head_stamp) == null) head_file_bytes *| 2 else 0;
         var req = scheduler_mod.GenRequest{ .ctx = &job, .run = decisionJobRun, .model = lm, .decision = true, .peak_bytes = decisionPeakBytes(lm, &enc, &qs, cfg.hidden_size, head_bytes, head_dir, dir_hash, head_stamp), .head_bytes = head_bytes, .head_file_bytes = head_file_bytes, .head_dir_hash = dir_hash, .head_stamp_key = head_stamp, .head_dir = head_dir, .decision_head = true, .merge = .{ .run_many = decisionJobRunMany, .key = merge_key, .decision_key = merge_key_struct, .weight = @max(1, (enc.ids.len + 63) / 64), .window_us = batch_window_us, .batched = true } };
-        scheduler.runGeneration(&req) catch {
-            try sendErrorResponse(allocator, stream, "500 Internal Server Error", "internal_error", "Decision job could not run.", 500);
-            return;
+        scheduler.runGeneration(&req) catch |err| switch (err) {
+            error.Shutdown => {
+                try sendErrorResponse(allocator, stream, "503 Service Unavailable", "shutting_down", "Server is shutting down", 503);
+                return;
+            },
+            error.PrefillHeldForMemory => {
+                try @import("../http/errors.zig").sendErrorResponseWithReason(allocator, stream, "503 Service Unavailable", "service_unavailable", "decision prefill held for memory; retry when memory is free", 503, "PrefillHeldForMemory");
+                return;
+            },
+            else => {
+                try sendErrorResponse(allocator, stream, "500 Internal Server Error", "internal_error", "Decision job could not run.", 500);
+                return;
+            },
         };
         return;
     }

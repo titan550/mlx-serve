@@ -634,15 +634,7 @@ fn printUsage(io: std.Io) void {
     stdout_w.interface.flush() catch {};
 }
 
-/// The launch's adapter-path check: a spec counts as found only when it RESOLVES to a readable
-/// weights file — a PEFT directory layout included (`validatePath` alone refuses directories).
-fn loraAdmit(io: std.Io, allocator: std.mem.Allocator, spec: []const u8) !void {
-    const weights = lora_stack.resolveAdapterWeights(io, allocator, spec) catch |e| return e;
-    allocator.free(weights);
-}
-
-/// An alias that names a real model id can never select its adapter — the registry id wins at
-/// resolve time — so a colliding alias refuses the launch instead of letting the flag lie.
+/// Maps an adapter resolution error to the launch refusal text.
 fn launchAdapterReason(e: adapters_mod.Error) []const u8 {
     return switch (e) {
         error.BadAdapterName => "adapter not found (use a bare name under the adapter root or an absolute path)",
@@ -656,11 +648,6 @@ fn launchAdapterReason(e: adapters_mod.Error) []const u8 {
 
 fn loraRefuseShadow(alias: []const u8) noreturn {
     log.err("--lora-module alias '{s}' shadows a model id; rename the alias\n", .{alias});
-    std.process.exit(1);
-}
-
-fn loraRefuse(e: anyerror, path: []const u8) noreturn {
-    log.err("adapter not found ({s}): '{s}'\n", .{ @errorName(e), path });
     std.process.exit(1);
 }
 
@@ -1564,11 +1551,16 @@ pub fn main(init: std.process.Init) !void {
                 std.process.exit(1);
             }
             if (!res.under_root) log.info("[adapter] launch --lora resolved to {s}\n", .{res.path});
+            // Launch fields borrow res.path/reference for process lifetime; free the parsed package and name.
             l.path = res.path;
             l.reference = res.reference;
             l.scale_override = l.scale;
             l.scale = l.scale orelse pkg_lora.?.scale;
             l.manifest_hash = res.manifest_hash;
+            l.fingerprint = res.fingerprint;
+            var pkg = res.package;
+            if (pkg) |*p| p.deinit(allocator);
+            allocator.free(res.name);
         }
         for (lora_modules[0..lora_module_n]) |*m| {
             const raw = m.path;
@@ -1582,18 +1574,21 @@ pub fn main(init: std.process.Init) !void {
                 std.process.exit(1);
             }
             if (!res.under_root) log.info("[adapter] launch --lora-module {s} resolved to {s}\n", .{ m.alias, res.path });
+            // Launch fields borrow res.path/reference for process lifetime; free the parsed package and name.
             m.path = res.path;
             m.reference = res.reference;
             m.scale_override = m.scale;
             m.scale = m.scale orelse pkg_lora.?.scale;
             m.manifest_hash = res.manifest_hash;
+            m.fingerprint = res.fingerprint;
+            var pkg = res.package;
+            if (pkg) |*p| p.deinit(allocator);
+            allocator.free(res.name);
         }
         const primary_id = dirBasename(model_dir);
         for (lora_modules[0..lora_module_n]) |m| {
             if (lora_stack.aliasShadows(m.alias, primary_id, &.{})) loraRefuseShadow(m.alias);
         }
-        if (lora_single) |l| loraAdmit(io, allocator, l.path) catch |e| loraRefuse(e, l.path);
-        for (lora_modules[0..lora_module_n]) |m| loraAdmit(io, allocator, m.path) catch |e| loraRefuse(e, m.path);
         lora_stack.setLaunch(model_dir, lora_single, lora_modules[0..lora_module_n]);
     }
     // A GLP vector steers one model: the launch keys on the resolved `--model` dir too, read by that model's load.

@@ -12,7 +12,7 @@ pub const Entry = struct {
     /// Effective strength for an ablation entry (request override, else manifest default, else 1.0).
     strength: f32 = 1.0,
 
-    /// The selected weights directory of the package's lora part.
+    /// The selected weights file of the package's lora part.
     pub fn loraPath(self: *const Entry) []const u8 {
         return self.resolved.package.?.lora.?.weights;
     }
@@ -108,56 +108,43 @@ pub fn topLevelKeys(body: []const u8) Keys {
     while (i < body.len and std.ascii.isWhitespace(body[i])) i += 1;
     if (i >= body.len or body[i] != '{') return out;
     i += 1;
-    var depth: usize = 1;
-    while (i < body.len and depth > 0) {
+    while (i < body.len) {
         while (i < body.len and std.ascii.isWhitespace(body[i])) i += 1;
-        if (i >= body.len) break;
-        if (body[i] == '}') {
-            depth -= 1;
-            i += 1;
-            continue;
-        }
-        if (body[i] == ']') {
-            if (depth > 1) depth -= 1;
-            i += 1;
-            continue;
-        }
+        if (i >= body.len or body[i] == '}') break;
         if (body[i] == ',') {
             i += 1;
             continue;
         }
-        if (body[i] == '"') {
-            const start = i + 1;
-            i = skipString(body, i);
-            if (i > body.len) break;
-            const key = body[start .. i - 1];
-            while (i < body.len and std.ascii.isWhitespace(body[i])) i += 1;
-            if (i < body.len and body[i] == ':') {
-                i += 1;
-                while (i < body.len and std.ascii.isWhitespace(body[i])) i += 1;
-                const is_null = i + 4 <= body.len and std.mem.eql(u8, body[i .. i + 4], "null");
-                // A null value is the same as an omitted field; do not mark its key.
-                if (depth == 1 and !is_null) {
-                    if (keyEquals(key, "adapters")) out.adapters = true else if (keyEquals(key, "cache")) out.cache = true else if (keyEquals(key, "ablation")) out.ablation = true else if (keyEquals(key, "lora_path") or keyEquals(key, "lora_scale") or keyEquals(key, "lora_paths") or keyEquals(key, "lora_scales")) {
-                        out.lora = true;
-                        if (keyEquals(key, "lora_paths") or keyEquals(key, "lora_scales")) out.lora_plural = true;
-                    }
-                }
-                continue;
-            }
+        if (body[i] != '"') {
+            i += 1;
             continue;
         }
-        switch (body[i]) {
-            '{' => depth += 1,
-            '[' => {
-                // A container inside a member value: skip the whole value so its strings are not keys.
-                i = skipValue(body, i);
-                continue;
-            },
-            ']', '}', ':' => {},
-            else => {},
-        }
+        const start = i + 1;
+        i = skipString(body, i);
+        if (i > body.len) break;
+        const key = body[start .. i - 1];
+        while (i < body.len and std.ascii.isWhitespace(body[i])) i += 1;
+        if (i >= body.len or body[i] != ':') continue;
         i += 1;
+        while (i < body.len and std.ascii.isWhitespace(body[i])) i += 1;
+        const is_null = i + 4 <= body.len and std.mem.eql(u8, body[i .. i + 4], "null");
+        // A null value is the same as an omitted field; do not mark its key.
+        if (!is_null) {
+            if (keyEquals(key, "adapters")) out.adapters = true else if (keyEquals(key, "cache")) out.cache = true else if (keyEquals(key, "ablation")) out.ablation = true else if (keyEquals(key, "lora_path") or keyEquals(key, "lora_scale") or keyEquals(key, "lora_paths") or keyEquals(key, "lora_scales")) {
+                out.lora = true;
+                if (keyEquals(key, "lora_paths") or keyEquals(key, "lora_scales")) out.lora_plural = true;
+            }
+        }
+        // Skip the whole value so strings inside it are never read as keys.
+        if (is_null) {
+            i += 4;
+        } else if (i < body.len and body[i] == '"') {
+            i = skipString(body, i);
+        } else if (i < body.len and (body[i] == '{' or body[i] == '[')) {
+            i = skipValue(body, i);
+        } else {
+            while (i < body.len and body[i] != ',' and body[i] != '}') i += 1;
+        }
     }
     return out;
 }
@@ -421,20 +408,18 @@ pub fn parse(a: std.mem.Allocator, io: std.Io, body: []const u8, opts: Options) 
             },
             else => return refuse(a, 400, "BadAdapters", "adapter entry must be a string or an object"),
         }
+        if (opts.allow_decision_head and !opts.decision_seam_ok) return refuse(a, 400, "UnsupportedAdapterKindOnRoute", "this model has no decision trunk for adapter selection");
         const res = switch (try resolveEntry(a, io, ref)) {
             .ok => |r| r,
             .refused => |r| return .{ .refused = r },
         };
-        if (opts.allow_decision_head and !opts.decision_seam_ok) return refuse(a, 400, "UnsupportedAdapterKindOnRoute", "this model has no decision trunk for adapter selection");
         const pkg = res.package;
         const has_lora = pkg != null and pkg.?.lora != null;
         const has_ablation = pkg != null and pkg.?.ablation != null;
         const has_head = pkg != null and pkg.?.decision_head != null;
-        const effective_scale_override: ?f32 = if (has_lora) scale_override else null;
         if (!has_lora and scale_override != null) return refuse(a, 400, "BadAdapters", "scale requires a lora part");
         if (!has_ablation and strength_override != null) return refuse(a, 400, "BadAdapters", "strength requires an ablation part");
         if (has_ablation and !opts.allow_ablation) return refuse(a, 400, "UnsupportedAdapterKindOnRoute", "ablation adapters are served on /v1/chat/completions and /v1/completions only");
-        if (has_lora and !opts.allow_adapters) return refuse(a, 400, "UnsupportedAdapterKindOnRoute", "this route does not apply adapters");
         // A decision_head package is decisions/systemone-only: never on chat/completions, even when it also carries a lora part.
         if (has_head and !opts.allow_decision_head) return refuse(a, 400, "UnsupportedAdapterKindOnRoute", "a package carrying a decision_head part is served on /v1/decisions and /v1/systemone only");
         if (has_ablation) {
@@ -450,7 +435,7 @@ pub fn parse(a: std.mem.Allocator, io: std.Io, body: []const u8, opts: Options) 
         const ablation_default_strength = if (has_ablation) pkg.?.ablation.?.strength else 1.0;
         req.entries[req.count] = .{
             .resolved = res,
-            .scale = if (has_lora) (effective_scale_override orelse lora_default_scale) else null,
+            .scale = if (has_lora) (scale_override orelse lora_default_scale) else null,
             .strength = if (has_ablation) (strength_override orelse ablation_default_strength) else 1.0,
         };
         req.count += 1;
@@ -796,7 +781,7 @@ test "parse: package parts (lora-only, ablation-only, head-only) do not unwrap a
     const sha = "e6d60019df2479b700341c2b0d953ff3dee36fecf6e41824a4a239489341c123";
     // lora-only package (no ablation part -> ablation default must not be unwrapped)
     try tmp.dir.createDirPath(testing.io, "pkg-lora/lora");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "pkg-lora/lora/adapter_config.json", .data = "{}" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "pkg-lora/lora/adapter_config.json", .data = "{\"peft_type\":\"LORA\",\"r\":4,\"lora_alpha\":8,\"target_modules\":[\"q_proj\"]}" });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "pkg-lora/lora/adapter_model.safetensors", .data = "x" });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "pkg-lora/manifest.json", .data = "{\"format\":\"adapter-package\",\"version\":1,\"base\":{\"config_sha256\":\"" ++ sha ++ "\"},\"parts\":{\"lora\":{\"dir\":\"lora\",\"defaults\":{\"scale\":0.5}}}}" });
     const lora_pkg = switch (try parse(a, testing.io, "{\"adapters\":[\"pkg-lora\"]}", low())) {

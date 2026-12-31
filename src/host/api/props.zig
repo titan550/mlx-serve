@@ -392,14 +392,28 @@ fn configDigestsJson(allocator: std.mem.Allocator, io: std.Io, lm: *LoadedModel)
     return std.fmt.allocPrint(allocator, ",\"effective_config_sha256\":\"{s}\",\"raw_config_sha256\":\"{s}\"", .{ eff, raw });
 }
 
+var adapters_props_cache_mu: std.Io.Mutex = .init;
+var adapters_props_cache_stamp: u64 = 0;
+var adapters_props_cache_json: ?[]u8 = null;
+
 /// The installed named adapter packages under the adapter root: name, parts and resolved settings, never a path.
 pub fn adaptersPropsJson(allocator: std.mem.Allocator, io: std.Io) ![]u8 {
+    adapters_props_cache_mu.lockUncancelable(io);
+    defer adapters_props_cache_mu.unlock(io);
+    const stamp = adapters_stack.catalogStamp(io);
+    if (adapters_props_cache_json) |cached| {
+        if (adapters_props_cache_stamp == stamp) return allocator.dupe(u8, cached) catch return error.OutOfMemory;
+    }
     const entries = adapters_stack.catalog(allocator, io) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => &[_]adapters_stack.CatalogEntry{},
     };
     defer adapters_stack.freeCatalog(allocator, entries);
-    return adaptersPropsJsonFor(allocator, entries);
+    const json = try adaptersPropsJsonFor(allocator, entries);
+    if (adapters_props_cache_json) |old| std.heap.page_allocator.free(old);
+    adapters_props_cache_json = std.heap.page_allocator.dupe(u8, json) catch null;
+    adapters_props_cache_stamp = stamp;
+    return json;
 }
 
 /// Render the catalog projection for `entries` (the test seam).
@@ -427,8 +441,8 @@ fn adaptersPropsJsonFor(allocator: std.mem.Allocator, entries: []const adapters_
         var first_setting = true;
         if (e.has_lora) {
             try out.appendSlice(allocator, "\"lora\":{\"scale\":");
-            // A package lora's resolved default is 1.0 (the manifest may omit defaults.scale).
-            if (e.lora_scale) |s| try out.print(allocator, "{d}", .{s}) else try out.appendSlice(allocator, "1.0");
+            // A package lora's manifest default may be omitted: report null rather than guessing 1.0.
+            if (e.lora_scale) |s| try out.print(allocator, "{d}", .{s}) else try out.appendSlice(allocator, "null");
             try out.append(allocator, '}');
             first_setting = false;
         }
@@ -463,7 +477,7 @@ test "adaptersPropsJsonFor: package parts and settings" {
     defer a.free(json);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"kind\":\"package\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"parts\":[\"lora\",\"ablation\",\"decision_head\"]") != null);
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"lora\":{\"scale\":1.0}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"lora\":{\"scale\":null}") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"pinned\":true") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"lora\",\"defaults\"") == null);
 }
@@ -1113,4 +1127,37 @@ test "props: the adapter catalog lists names, kinds and defaults without paths" 
     try testing.expect(entry.get("pinned").?.bool);
     try testing.expect(entry.get("path") == null);
     try testing.expect(std.mem.indexOf(u8, body, base) == null);
+}
+
+test "props: adapter catalog memoizes by stamp and invalidates on manifest edit" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    const base_z = try testing.allocator.dupeSentinel(u8, base, 0);
+    defer testing.allocator.free(base_z);
+    const over = env.override(.MLX_SERVE_ADAPTERS_DIR, base_z.ptr);
+    defer over.restore();
+    const alpha = try std.fs.path.join(testing.allocator, &.{ base, "alpha" });
+    defer testing.allocator.free(alpha);
+    try std.Io.Dir.cwd().createDirPath(testing.io, alpha);
+    const m1 = "{\"format\":\"adapter-package\",\"version\":1,\"base\":{\"config_sha256\":\"" ++ adapters_stack.test_pin ++ "\"},\"parts\":{\"lora\":{\"dir\":\".\",\"defaults\":{\"scale\":0.5}}}}";
+    try adapters_stack.writeTestLoraDir(testing.allocator, alpha, m1);
+    const frag1 = try adaptersPropsJson(a, testing.io);
+    const frag2 = try adaptersPropsJson(a, testing.io);
+    try testing.expectEqualStrings(frag1, frag2);
+    const m2 = "{\"format\":\"adapter-package\",\"version\":1,\"base\":{\"config_sha256\":\"" ++ adapters_stack.test_pin ++ "\"},\"parts\":{\"lora\":{\"dir\":\".\",\"defaults\":{\"scale\":0.25}}}}";
+    try adapters_stack.writeTestLoraDir(testing.allocator, alpha, m2);
+    const frag3 = try adaptersPropsJson(a, testing.io);
+    try testing.expect(!std.mem.eql(u8, frag1, frag3));
+    try testing.expect(std.mem.indexOf(u8, frag3, "0.25") != null);
+    const model_path = try std.fs.path.join(testing.allocator, &.{ alpha, "adapter_model.safetensors" });
+    defer testing.allocator.free(model_path);
+    try std.Io.Dir.cwd().deleteFile(testing.io, model_path);
+    const frag4 = try adaptersPropsJson(a, testing.io);
+    try testing.expect(!std.mem.eql(u8, frag3, frag4));
+    try testing.expect(std.mem.indexOf(u8, frag4, "\"adapters\":[]") != null);
 }

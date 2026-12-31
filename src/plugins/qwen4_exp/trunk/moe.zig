@@ -91,85 +91,6 @@ pub fn moeRouterLogits(self: *Trunk, router_x: mlx.mlx_array, mw: *const MoeMlpW
     return qm.qmatmulFor(router_x, mw.router_w, mw.router_s, mw.router_b, qp.bits, qp.group_size, qp.mode, if (self.solo_decode) .router else .standard, self.s);
 }
 
-/// The stacked routed-expert delta `x @ A[e] @ B[e]`, scaled and squeezed to the projection's row shape.
-/// A mixed group's routed delta: each sorted pair belongs to a slot, so its delta comes from that slot's adapter
-/// ref (the pair's expert row of the stacked refs), and the pairs concatenate in sorted order.
-fn loraExpertDeltaRows(self: *Trunk, x: mlx.mlx_array, idx: mlx.mlx_array, lhs_idx: mlx.mlx_array, out_dim: c_int, mw: *const MoeMlpWeights, comptime field: []const u8) !mlx.mlx_array {
-    try mlx.check(mlx.mlx_array_eval(lhs_idx));
-    try mlx.check(mlx.mlx_array_eval(idx));
-    // `lhs_idx[p]` is the row the gather's lhs takes for sorted pair p: that row's slot owns the pair.
-    const lhs = mlx.mlx_array_data_uint32(lhs_idx).?;
-    const ex = mlx.mlx_array_data_uint32(idx).?;
-    const total: usize = @intCast(mlx.mlx_array_size(idx));
-    const xshape = mlx.getShape(x);
-    const in_dim: c_int = xshape[xshape.len - 1];
-    var x2 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(x2);
-    try mlx.check(mlx.mlx_reshape(&x2, x, &[_]c_int{ @intCast(total), in_dim }, 2, self.s));
-    // The routed pairs are tokens x top-K, unbounded by the batch cap: the parts array is sized to them.
-    const parts = try self.allocator.alloc(mlx.mlx_array, @max(total, 1));
-    defer self.allocator.free(parts);
-    var n: usize = 0;
-    defer for (parts[0..n]) |p| {
-        self.row_delta_parts.append(self.allocator, p) catch {
-            _ = mlx.mlx_array_free(p);
-        };
-    };
-    for (0..total) |p| {
-        const ref = self.refForRowMw(self.row_adapter_ids[lhs[p]], mw, field);
-        var xs = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_slice(&xs, x2, &[_]c_int{ @intCast(p), 0 }, 2, &[_]c_int{ @intCast(p + 1), in_dim }, 2, &[_]c_int{ 1, 1 }, 2, self.s));
-        defer _ = mlx.mlx_array_free(xs);
-        var row = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_reshape(&row, xs, &[_]c_int{ 1, in_dim }, 2, self.s));
-        defer _ = mlx.mlx_array_free(row);
-        if (ref) |r| {
-            const e = [_]u32{ex[p]};
-            const ei = mlx.mlx_array_new_data(&e, &[_]c_int{1}, 1, .uint32);
-            defer _ = mlx.mlx_array_free(ei);
-            var at_e = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(at_e);
-            try mlx.check(mlx.mlx_take_axis(&at_e, r.at, ei, 0, self.s));
-            var bt_e = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(bt_e);
-            try mlx.check(mlx.mlx_take_axis(&bt_e, r.bt, ei, 0, self.s));
-            var xa = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(xa);
-            try mlx.check(mlx.mlx_matmul(&xa, row, at_e, self.s));
-            var y = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(y);
-            try mlx.check(mlx.mlx_matmul(&y, xa, bt_e, self.s));
-            const sc = mlx.mlx_array_new_float(r.scale);
-            defer _ = mlx.mlx_array_free(sc);
-            var scaled = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_multiply(&scaled, y, sc, self.s));
-            var out = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_astype(&out, scaled, mlx.mlx_array_dtype(y), self.s));
-            _ = mlx.mlx_array_free(scaled);
-            parts[n] = out;
-        } else {
-            // A base row's delta is zero: it must still occupy its pair's row in the concatenation.
-            var z = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_zeros(&z, &[_]c_int{ 1, out_dim }, 2, mlx.mlx_array_dtype(row), self.s));
-            parts[n] = z;
-        }
-        n += 1;
-    }
-    const vec = mlx.mlx_vector_array_new_data(parts.ptr, @intCast(n));
-    defer _ = mlx.mlx_vector_array_free(vec);
-    var cat = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(cat);
-    try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 0, self.s));
-    return cat;
-}
-
-/// Whether any row's adapter names `field` (`experts_gate_up`, `experts_down`): a mixed group of attention-only
-/// adapters has no expert delta, so the per-pair zero matrix and its add are skipped.
-fn anyRowExpertRef(self: *Trunk, mw: *const MoeMlpWeights, comptime field: []const u8) bool {
-    for (self.row_adapter_ids) |id| if (self.refForRowMw(id, mw, field) != null) return true;
-    return false;
-}
-
 fn loraExpertDelta(self: *Trunk, x: mlx.mlx_array, r: lora.Ref, idx: mlx.mlx_array) !mlx.mlx_array {
     // The gather needs the base's [N,1,in] row shape; a 2-D `x` broadcasts the rhs indices into a cross product.
     const xs = mlx.getShape(x);
@@ -225,7 +146,8 @@ pub fn moeSharedDown(self: *Trunk, comptime proj: SharedProjKind, x: mlx.mlx_arr
         if (batched_gu and mw.shared_gu.widths[0] == mw.shared_gu.widths[1]) {
             if (try swigluJoined(self.s, both)) |act| {
                 defer _ = mlx.mlx_array_free(act);
-                return self.moeSharedProject(proj, act, mw.shared_down_w, mw.shared_down_s, mw.shared_down_b, widths);
+                const down_t = if (folded) |fd| fd.down else null;
+                return self.moeSharedProject(proj, act, if (down_t) |t| t.w else mw.shared_down_w, if (down_t) |t| t.s else mw.shared_down_s, if (down_t) |t| t.b else mw.shared_down_b, widths);
             }
         }
         gate = mlx.mlx_array_new();
@@ -543,7 +465,8 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
     // `shared_down` is skipped entirely. Every other arm still wants it materialized.
     // The fold fuses a BASE-ONLY shared expert; an adapter's shared-expert deltas must decline it.
     const adapter_lr = if (self.active_adapter) |ad| ad.by_mw.get(mw_key) else null;
-    const shared_lora = adapter_lr != null and (adapter_lr.?.shared_gate != null or adapter_lr.?.shared_up != null or adapter_lr.?.shared_down != null);
+    const folded_shared = if (self.active_adapter) |ad| ad.folded_shared.get(mw_key) != null else false;
+    const shared_lora = folded_shared or (adapter_lr != null and (adapter_lr.?.shared_gate != null or adapter_lr.?.shared_up != null or adapter_lr.?.shared_down != null));
     const a4_fold: ?moe_affine4.SharedFold = blk: {
         if (routed.gate_logit.ctx == null or shared_lora) break :blk null;
         // The fold reads the resident bank's shape; a streamed layer's bank is only fetched further down.
@@ -952,14 +875,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
             var up_out = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(up_out);
             try mlx.check(mlx.mlx_squeeze(&up_out, up_out_3d, self.s));
-            // A mixed group's pairs carry different adapters: the delta is per pair, from each pair's own ref.
             const gate_delta: ?mlx.mlx_array = gd: {
-                if (self.row_adapter_ids.len > 0) {
-                    if (!anyRowExpertRef(self, mw, "experts_gate_up")) break :gd null;
-                    const gshape = mlx.getShape(gate_out);
-                    // The gate_up ref joins gate and up, so its delta is twice the gate's width.
-                    break :gd try loraExpertDeltaRows(self, x_rep, sorted_inds, lhs_idx, gshape[gshape.len - 1] * 2, mw, "experts_gate_up");
-                }
                 // The indexed-input verify path holds ungathered token rows: an expert delta would pair a
                 // token with another expert's route, so refuse by name rather than serve wrong logits. An
                 // attention-only adapter names no expert ref and keeps the arm.
@@ -1037,11 +953,6 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         defer _ = mlx.mlx_array_free(down_squeezed);
         try mlx.check(mlx.mlx_squeeze(&down_squeezed, down_3d, self.s)); // [N, hidden]
         const down_delta: ?mlx.mlx_array = dd: {
-            if (self.row_adapter_ids.len > 0) {
-                if (!anyRowExpertRef(self, mw, "experts_down")) break :dd null;
-                const dshape = mlx.getShape(down_squeezed);
-                break :dd try loraExpertDeltaRows(self, act_exp, sorted_inds, lhs_idx, dshape[dshape.len - 1], mw, "experts_down");
-            }
             if (lr) |l| if (l.experts_down) |r| break :dd try loraExpertDelta(self, act_exp, r, sorted_inds);
             break :dd null;
         };

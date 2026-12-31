@@ -178,7 +178,7 @@ pub fn forwardQwen4VerifyRows(
     }
     const joined_ab: ?hc_decode2.Ablate = if (group) |*g| blk: {
         // One `per` serves every slot: unequal per-slot row counts would assign rows to the wrong direction.
-        for (rows[1..]) |r| if (r.seq != rows[0].seq) return error.AblationMixedSeq;
+        for (rows[1..initialized]) |r| if (r.seq != rows[0].seq) return error.AblationMixedSeq;
         break :blk g.pending(rows[0].seq);
     } else null;
 
@@ -478,7 +478,8 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
                     self.loraRefFor(@intCast(layer_idx), "lin_z") != null or
                     self.loraRefFor(@intCast(layer_idx), "lin_a") != null or
                     self.loraRefFor(@intCast(layer_idx), "lin_b") != null or
-                    self.loraRefFor(@intCast(layer_idx), "lin_out") != null;
+                    self.loraRefFor(@intCast(layer_idx), "lin_out") != null or
+                    self.foldedFor(@intCast(layer_idx), "lin_out") != null;
                 if (batch_proj and !la.combined_proj and !linear_lora) {
                     var gdn_in: GdnVerifyInputs = .{};
                     defer gdn_in.deinit();
@@ -559,7 +560,7 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
         };
         defer _ = mlx.mlx_array_free(attn_out);
         // A single slot folds its ablation into the deferred write; a joined batch refuses it (plugin.zig).
-        try self.hcWriteOrDefer(&h, attn_out, pre.inj, 1, total, lw.hc_mlp.?.inject_flat, &pending, if (n == 1) (if (self.ablation) |a| Ablation.pending(a, total) else null) else null);
+        try self.hcWriteOrDefer(&h, attn_out, pre.inj, 1, total, lw.hc_mlp.?.inject_flat, &pending, null);
 
         var pre2 = try self.hcReadPending(&h, &lw.hc_mlp.?, 1, total, &pending);
         defer pre2.deinit();
@@ -568,7 +569,7 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
             .dense => |*dw| try self.denseMLP(pre2.mixed, dw),
         };
         defer _ = mlx.mlx_array_free(mlp_out);
-        try self.hcWriteOrDefer(&h, mlp_out, pre2.inj, 1, total, if (layer_idx + 1 < n_layers) ml[layer_idx + 1].hc_attn.?.inject_flat else .{ .ctx = null }, &pending, if (n == 1) (if (self.ablation) |a| Ablation.pending(a, total) else null) else null);
+        try self.hcWriteOrDefer(&h, mlp_out, pre2.inj, 1, total, if (layer_idx + 1 < n_layers) ml[layer_idx + 1].hc_attn.?.inject_flat else .{ .ctx = null }, &pending, null);
         try glp.steer(self, layer_idx, &h, 1, total, &pending);
         if (prefillEvalCadenceApplies(total) and ((layer_idx + 1) % eval_cadence == 0 or layer_idx + 1 == n_layers)) {
             // One sync for every row: `evalCadencePoint`'s reason to name each conv_state holds per row.

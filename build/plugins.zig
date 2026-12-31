@@ -89,9 +89,21 @@ fn pluginUsesEngine(b: *std.Build, name: []const u8) bool {
             } else if (e.kind == .file and std.mem.endsWith(u8, e.name, ".zig")) {
                 const text = root.readFileAlloc(io, b.fmt("{s}/{s}", .{ dir_path, e.name }), b.allocator, .limited(1 << 20)) catch continue;
                 defer b.allocator.free(text);
-                if (std.mem.indexOf(u8, text, "@import(\"../../engines/") != null) return true;
+                if (importsEngines(text)) return true;
             }
         }
+    }
+    return false;
+}
+
+/// True when `text` imports a path under `engines/` (any relative depth, not a comment-only mention).
+fn importsEngines(text: []const u8) bool {
+    var i: usize = 0;
+    while (std.mem.indexOfPos(u8, text, i, "@import(\"")) |p| {
+        const start = p + "@import(\"".len;
+        const end = std.mem.indexOfScalarPos(u8, text, start, '"') orelse return false;
+        if (std.mem.indexOf(u8, text[start..end], "engines/") != null) return true;
+        i = end + 1;
     }
     return false;
 }

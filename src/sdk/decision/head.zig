@@ -21,26 +21,106 @@ const Allocator = std.mem.Allocator;
 
 pub const MAX_LENGTH = 16384;
 
-/// The head files' (mtime, size) stamp: a cheap identity for a selected head dir, remapped off 0 so it
-/// never collides with the "no slot" sentinel. The content-hash slot key is deferred (tracked).
+const Stamp = struct { size: u64 = 0, mtime: i128 = 0, ctime: i128 = 0, present: bool = false };
+
+fn fileStamp(io: std.Io, path: []const u8) Stamp {
+    const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch return .{};
+    return .{ .size = st.size, .mtime = st.mtime.nanoseconds, .ctime = st.ctime.nanoseconds, .present = true };
+}
+
+fn sameStamp(a: Stamp, b: Stamp) bool {
+    return a.present == b.present and a.size == b.size and a.mtime == b.mtime and a.ctime == b.ctime;
+}
+
+const StampCacheEntry = struct {
+    dir: []u8,
+    cfg: Stamp,
+    weights: Stamp,
+    key: u64,
+};
+var stamp_cache_mu: std.Io.Mutex = .init;
+var stamp_cache: [32]StampCacheEntry = undefined;
+var stamp_cache_n: usize = 0;
+var stamp_cache_next: usize = 0;
+
+/// Content identity of the head files for a selected head dir, remapped off 0 so it never collides with the
+/// "no slot" sentinel. The digest is cached by (size, mtime, ctime) so a same-stamp rewrite still recomputes
+/// while repeated requests do not re-read the weights.
 pub fn headStampKey(io: std.Io, dir: []const u8) u64 {
     const a = std.heap.c_allocator;
+    const cfg_path = std.fmt.allocPrint(a, "{s}/joint_head_config.json", .{dir}) catch return 1;
+    defer a.free(cfg_path);
+    const w_path = std.fmt.allocPrint(a, "{s}/joint_head.safetensors", .{dir}) catch return 1;
+    defer a.free(w_path);
+    const cfg = fileStamp(io, cfg_path);
+    const weights = fileStamp(io, w_path);
+    var hit: ?u64 = null;
+    stamp_cache_mu.lockUncancelable(io);
+    for (stamp_cache[0..stamp_cache_n]) |e| {
+        if (e.cfg.present == cfg.present and e.cfg.size == cfg.size and e.cfg.mtime == cfg.mtime and e.cfg.ctime == cfg.ctime and
+            e.weights.present == weights.present and e.weights.size == weights.size and e.weights.mtime == weights.mtime and e.weights.ctime == weights.ctime and
+            std.mem.eql(u8, e.dir, dir))
+        {
+            hit = e.key;
+            break;
+        }
+    }
+    stamp_cache_mu.unlock(io);
+    if (hit) |k| {
+        // Re-stat before trusting a cache hit: a rewrite after the first stat must not return the old key.
+        if (sameStamp(cfg, fileStamp(io, cfg_path)) and sameStamp(weights, fileStamp(io, w_path))) return k;
+    }
     var h = std.hash.Wyhash.init(0x6865_6b65);
-    for ([_][]const u8{ "joint_head_config.json", "joint_head.safetensors" }) |name| {
-        const path = std.fmt.allocPrint(a, "{s}/{s}", .{ dir, name }) catch return 1;
-        defer a.free(path);
-        const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch {
+    for ([_][]const u8{ "joint_head_config.json", "joint_head.safetensors" }, [_][]const u8{ cfg_path, w_path }, [_]Stamp{ cfg, weights }) |name, path, st| {
+        h.update(name);
+        h.update(":");
+        if (!st.present) {
             // A missing file is its own state: hash its path, not a shared sentinel, so two heads whose
             // files are absent never share a stamp key.
             h.update("missing:");
             h.update(path);
             continue;
+        }
+        const f = std.Io.Dir.cwd().openFile(io, path, .{}) catch {
+            h.update("missing:");
+            h.update(path);
+            continue;
         };
-        h.update(&std.mem.toBytes(st.mtime.nanoseconds));
-        h.update(&std.mem.toBytes(st.size));
+        defer f.close(io);
+        var rb: [4096]u8 = undefined;
+        var rs = f.reader(io, &rb);
+        var piece: [64 << 10]u8 = undefined;
+        while (true) {
+            const n = rs.interface.readSliceShort(&piece) catch {
+                h.update("readerr:");
+                break;
+            };
+            h.update(piece[0..n]);
+            if (n < piece.len) break;
+        }
     }
     const d = h.final();
-    return if (d == 0) 1 else d;
+    const key = if (d == 0) 1 else d;
+    // Cache only when the files did not change while hashing; otherwise the next call re-stats and recomputes.
+    if (!sameStamp(cfg, fileStamp(io, cfg_path)) or !sameStamp(weights, fileStamp(io, w_path))) return key;
+    stamp_cache_mu.lockUncancelable(io);
+    const idx = if (stamp_cache_n < stamp_cache.len) blk: {
+        const i = stamp_cache_n;
+        stamp_cache_n += 1;
+        break :blk i;
+    } else blk: {
+        const i = stamp_cache_next;
+        stamp_cache_next = (stamp_cache_next + 1) % stamp_cache.len;
+        std.heap.page_allocator.free(stamp_cache[i].dir);
+        break :blk i;
+    };
+    const dir_copy = std.heap.page_allocator.dupe(u8, dir) catch {
+        stamp_cache_mu.unlock(io);
+        return key;
+    };
+    stamp_cache[idx] = .{ .dir = dir_copy, .cfg = cfg, .weights = weights, .key = key };
+    stamp_cache_mu.unlock(io);
+    return key;
 }
 const MAX_OPTIONS = 255;
 const MAX_RENDER_BYTES = 1 << 20;
@@ -80,7 +160,19 @@ pub fn resolveMaxLength(model_max_positions: u32, requested: ?std.json.Value) !u
 
 /// Parse a SystemOne `/v1/decisions` body: `{model?, state, questions}`.
 pub fn parse(a: Allocator, body: []const u8) !std.json.Parsed(Request) {
-    return std.json.parseFromSlice(Request, a, body, .{ .ignore_unknown_fields = true });
+    try djson.checkJsonDepth(body);
+    var parsed = try djson.parseRequestJson(a, body);
+    errdefer parsed.deinit();
+    if (parsed.value != .object) return error.BadDecisionRequest;
+    const obj = parsed.value.object;
+    const state = obj.get("state") orelse return error.MissingField;
+    const questions = obj.get("questions") orelse return error.MissingField;
+    const model_name: ?[]const u8 = if (obj.get("model")) |v| switch (v) {
+        .null => null,
+        .string => |s| s,
+        else => return error.BadDecisionRequest,
+    } else null;
+    return .{ .value = .{ .model = model_name, .state = state, .questions = questions, .max_length = obj.get("max_length"), .truncate = obj.get("truncate") }, .arena = parsed.arena };
 }
 
 pub const QType = enum { noul, choice, score };
@@ -400,13 +492,15 @@ pub const HeadConfig = struct {
 };
 
 /// A request adapter's lm_head delta (at [in,r], bt [r,out]), borrowed for the scoring pass.
-pub const AdapterHead = struct { at: A = .{ .ctx = null }, bt: A = .{ .ctx = null } };
+pub const AdapterHead = struct { at: A = .{ .ctx = null }, bt: A = .{ .ctx = null }, scale: f32 = 1.0 };
 
 fn adapterHeadDelta(o: *Ops, ids: []const u32, ah: AdapterHead) !A {
     const index = try o.own(mlx.mlx_array_new_data(ids.ptr, &[_]c_int{@intCast(ids.len)}, 1, .uint32));
     const bcols = try o.g.call(mlx.mlx_take_axis, .{ ah.bt, index, 1 });
     const prod = try o.binary(mlx.mlx_matmul, ah.at, bcols);
-    return o.transpose(prod, &.{ 1, 0 });
+    const delta = try o.transpose(prod, &.{ 1, 0 });
+    if (ah.scale == 1.0) return delta;
+    return o.mul(delta, try o.scalar(delta, ah.scale));
 }
 
 pub const Ops = struct {
@@ -782,7 +876,7 @@ pub fn appendAnswers(a: Allocator, out: *std.ArrayList(u8), qs: anytype, probabi
             try djson.wireString(a, out, q.options[best].id);
         } else {
             var score: f64 = 0;
-            for (probs, 0..) |p, i| score += @as(f64, @floatFromInt(i)) * p;
+            for (probs, 0..) |p, i| score += @as(f64, @floatFromInt(q.options[i].order)) * p;
             try out.print(a, "\"score\":{d},\"legend\":{{", .{djson.roundProb(score)});
             for (q.options, 0..) |o, i| {
                 if (i != 0) try out.append(a, ',');
@@ -828,7 +922,7 @@ pub fn loadHead(io: std.Io, a: Allocator, dir: []const u8, hidden_size: u32, s: 
     defer f.close(io);
     var rb: [4096]u8 = undefined;
     var reader = f.reader(io, &rb);
-    const bytes = try reader.interface.allocRemaining(a, .limited(65536));
+    const bytes = try reader.interface.allocRemaining(a, .limited(256 << 10));
     defer a.free(bytes);
     const RawHeadConfig = struct {
         hidden_size: c_int,
@@ -930,6 +1024,21 @@ test "appendAnswers: choice, score and noul frame their fields and sorted probab
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\"noul\":0.9") != null);
 }
 
+test "appendAnswers: score weights by option order, not sorted array index" {
+    const a = std.testing.allocator;
+    const ids = [_][]const u8{ "0", "1", "10", "2", "3", "4", "5", "6", "7", "8", "9" };
+    const orders = [_]usize{ 0, 1, 10, 2, 3, 4, 5, 6, 7, 8, 9 };
+    var opts: [11]Option = undefined;
+    for (&opts, ids, orders) |*o, id, order| o.* = .{ .id = @constCast(id), .text = @constCast("{}"), .description = .null, .order = order };
+    const qs = [_]Question{.{ .id = @constCast("q"), .t = .score, .instruction = @constCast("Score?"), .options = &opts }};
+    var probs: [11]f64 = @splat(0);
+    probs[2] = 1.0;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    try appendAnswers(a, &out, &qs, &.{&probs});
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "\"score\":10") != null);
+}
+
 test "Questions.init sorts choice options by id and keeps the criteria order" {
     const a = std.testing.allocator;
     const doc = try std.json.parseFromSlice(std.json.Value, a, "{\"q\":{\"type\":\"choice\",\"criteria\":{\"z\":\"Z\",\"a\":\"A\"}}}", .{});
@@ -950,6 +1059,21 @@ test "decision parse: a body carries state and questions, unknown fields ignored
     defer parsed.deinit();
     try std.testing.expect(parsed.value.state == .object);
     try std.testing.expect(parsed.value.questions == .object);
+}
+
+test "decision parse: shared JSON guards reject deep nesting and preserve large numbers and lone surrogates" {
+    const a = std.testing.allocator;
+    var deep: std.ArrayList(u8) = .empty;
+    defer deep.deinit(a);
+    try deep.appendSlice(a, "{\"state\":");
+    for (0..513) |_| try deep.append(a, '[');
+    try deep.append(a, '0');
+    for (0..513) |_| try deep.append(a, ']');
+    try deep.append(a, '}');
+    try std.testing.expectError(error.NestingTooDeep, parse(a, deep.items));
+    const parsed = try parse(a, "{\"model\":\"\\ud800\",\"state\":{\"x\":12345678901234567890},\"questions\":{\"q\":{\"type\":\"noul\"}}}");
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.state.object.get("x").? == .number_string);
 }
 
 test "checkPromptFlavor: joint_schema, clef alias and absent are accepted, any other flavor is refused" {
@@ -979,6 +1103,45 @@ test "loadHead refuses a head whose hidden_size does not match the trunk" {
     const s = mlx.weightLoadStream();
     defer _ = mlx.mlx_stream_free(s);
     try std.testing.expectError(error.HeadGeometryMismatch, loadHead(std.testing.io, std.testing.allocator, dir, 2048, s));
+}
+
+test "adapter head delta applies the adapter scale" {
+    const a = std.testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var o = Ops.init(a, s);
+    defer o.deinit();
+    var atv = [_]f32{ 1, 2 };
+    const at = mlx.mlx_array_new_data(&atv, &[_]c_int{ 2, 1 }, 2, .float32);
+    defer free(at);
+    var btv = [_]f32{ 3, 4 };
+    const bt = mlx.mlx_array_new_data(&btv, &[_]c_int{ 1, 2 }, 2, .float32);
+    defer free(bt);
+    const ids = [_]u32{ 0, 1 };
+    const d1 = try adapterHeadDelta(&o, &ids, .{ .at = at, .bt = bt, .scale = 1.0 });
+    const d2 = try adapterHeadDelta(&o, &ids, .{ .at = at, .bt = bt, .scale = 2.0 });
+    try mlx.check(mlx.mlx_array_eval(d1));
+    try mlx.check(mlx.mlx_array_eval(d2));
+    const p1 = mlx.mlx_array_data_float32(d1) orelse return error.NoData;
+    const p2 = mlx.mlx_array_data_float32(d2) orelse return error.NoData;
+    for (0..4) |i| try std.testing.expectApproxEqAbs(2.0 * p1[i], p2[i], 1e-5);
+}
+
+test "headStampKey hashes content across same-stamp rewrites" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    try tmp.dir.writeFile(io, .{ .sub_path = "joint_head_config.json", .data = "{\"a\":1}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "joint_head.safetensors", .data = "abcd" });
+    const first = headStampKey(io, dir);
+    const st = try tmp.dir.statFile(io, "joint_head_config.json", .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = "joint_head_config.json", .data = "{\"a\":2}" });
+    const f = try tmp.dir.openFile(io, "joint_head_config.json", .{ .mode = .read_write });
+    defer f.close(io);
+    try f.setTimestamps(io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = st.mtime.nanoseconds } } });
+    try std.testing.expect(first != headStampKey(io, dir));
 }
 
 test "lm_prior head format parses and validates without joint-schema layout fields" {

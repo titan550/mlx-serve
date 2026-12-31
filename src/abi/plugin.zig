@@ -1528,6 +1528,7 @@ pub const WeightHooks = extern struct {
 pub const AdapterHeadRef = extern struct {
     at: ?*anyopaque = null,
     bt: ?*anyopaque = null,
+    scale: f32 = 1.0,
 };
 
 /// A model plugin's table, exported as `exportName(name, version)`. `claims` and `parse` never reach MLX.

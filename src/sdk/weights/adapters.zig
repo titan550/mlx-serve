@@ -12,7 +12,7 @@ const ablation_field = @import("../request/ablation.zig");
 const package_manifest = @import("package_manifest.zig");
 
 pub const Resolved = struct {
-    /// Canonical adapter path: the lora part dir when the package carries one, else the package dir.
+    /// Canonical adapter path: the lora part's weights file when the package carries one, else the package dir.
     path: []u8,
     /// The bare name, or the basename of an absolute path (header/log label; never a host path).
     name: []u8,
@@ -21,7 +21,7 @@ pub const Resolved = struct {
     reference: []u8,
     /// True when the request named the adapter by bare name.
     under_root: bool,
-    /// Hash of the exact `manifest.json` bytes.
+    /// Functional fingerprint of the package's parts (part-scoped config/weights metadata), not raw manifest bytes.
     manifest_hash: u64 = 0,
     /// File/manifest fingerprint of a lora adapter at resolution time (launch reuse compares it).
     fingerprint: lora_mod.AdapterFingerprint = .{},
@@ -93,14 +93,6 @@ fn realPathDir(io: std.Io, path: []const u8, buf: []u8) ![]const u8 {
     return buf[0..n];
 }
 
-fn contained(root_abs: []const u8, child: []const u8) bool {
-    const sep = std.fs.path.sep;
-    if (root_abs.len == 0 or child.len <= root_abs.len) return false;
-    if (!std.mem.startsWith(u8, child, root_abs)) return false;
-    if (root_abs[root_abs.len - 1] == sep) return true;
-    return child[root_abs.len] == sep;
-}
-
 /// Resolve a bare adapter name or an absolute path to its package, canonical path and manifest hash.
 pub fn resolve(a: std.mem.Allocator, io: std.Io, reference: []const u8) Error!Resolved {
     if (reference.len == 0) return error.BadAdapterName;
@@ -116,7 +108,7 @@ pub fn resolve(a: std.mem.Allocator, io: std.Io, reference: []const u8) Error!Re
     defer a.free(candidate);
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir_real = realPathDir(io, candidate, &dir_buf) catch return error.AdapterNotFound;
-    if (!contained(root_real, dir_real)) return error.AdapterOutsideRoot;
+    if (!package_manifest.contained(root_real, dir_real)) return error.AdapterOutsideRoot;
 
     return resolveDir(a, io, dir_real, reference, reference, true);
 }
@@ -125,7 +117,7 @@ pub fn resolve(a: std.mem.Allocator, io: std.Io, reference: []const u8) Error!Re
 fn resolveDir(a: std.mem.Allocator, io: std.Io, dir_real: []const u8, reference: []const u8, name: []const u8, under_root: bool) Error!Resolved {
     var info = detectDir(a, io, dir_real) catch |e| return e;
     errdefer info.package.deinit(a);
-    const out_path = if (info.package.lora) |lp| a.dupe(u8, lp.dir) catch return error.OutOfMemory else a.dupe(u8, dir_real) catch return error.OutOfMemory;
+    const out_path = if (info.package.lora) |lp| a.dupe(u8, lp.weights) catch return error.OutOfMemory else a.dupe(u8, dir_real) catch return error.OutOfMemory;
     errdefer a.free(out_path);
     const out_name = a.dupe(u8, name) catch return error.OutOfMemory;
     errdefer a.free(out_name);
@@ -137,7 +129,7 @@ fn resolveDir(a: std.mem.Allocator, io: std.Io, dir_real: []const u8, reference:
         .reference = out_ref,
         .under_root = under_root,
         .manifest_hash = info.manifest_hash,
-        .fingerprint = packageFingerprint(a, io, &info.package, info.manifest_hash),
+        .fingerprint = packageFingerprint(&info.package, info.manifest_hash),
         .package = info.package,
     };
 }
@@ -149,18 +141,14 @@ fn resolvePath(a: std.mem.Allocator, io: std.Io, reference: []const u8) Error!Re
         var abs_buf: [std.fs.max_path_bytes]u8 = undefined;
         const abs_n = std.Io.Dir.cwd().realPathFile(io, reference, &abs_buf) catch return error.AdapterNotFound;
         const abs_path = abs_buf[0..abs_n];
-        // Walk up to the package root (the directory holding manifest.json); bounded so a stray file
-        // outside any package refuses instead of scanning the filesystem.
+        // Walk up to the package root (the directory holding manifest.json); arbitrary part depth is allowed.
         var dir_name = std.fs.path.dirname(abs_path) orelse return error.BadAdapterManifest;
-        var depth: usize = 0;
         while (true) {
             const manifest_present = package_manifest.manifestContained(io, dir_name) catch |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.BadAdapterManifest => return error.BadAdapterManifest,
             };
             if (manifest_present) break;
-            if (depth >= 4) return error.BadAdapterManifest;
-            depth += 1;
             dir_name = std.fs.path.dirname(dir_name) orelse return error.BadAdapterManifest;
         }
         const manifest_path = std.fs.path.join(a, &.{ dir_name, "manifest.json" }) catch return error.OutOfMemory;
@@ -173,8 +161,8 @@ fn resolvePath(a: std.mem.Allocator, io: std.Io, reference: []const u8) Error!Re
         var info = detectFromManifest(a, io, dir_name, bytes) catch |e| return e;
         errdefer info.package.deinit(a);
         // The referenced file must belong to one of the package's parts.
-        if (!packageOwnsFile(a, &info.package, abs_path)) return error.BadAdapterManifest;
-        const out_path = if (info.package.lora) |lp| a.dupe(u8, lp.dir) catch return error.OutOfMemory else a.dupe(u8, dir_name) catch return error.OutOfMemory;
+        if (!packageOwnsFile(io, a, &info.package, abs_path)) return error.BadAdapterManifest;
+        const out_path = if (info.package.lora) |lp| a.dupe(u8, lp.weights) catch return error.OutOfMemory else a.dupe(u8, dir_name) catch return error.OutOfMemory;
         errdefer a.free(out_path);
         const out_name = a.dupe(u8, std.fs.path.basename(dir_name)) catch return error.OutOfMemory;
         errdefer a.free(out_name);
@@ -186,7 +174,7 @@ fn resolvePath(a: std.mem.Allocator, io: std.Io, reference: []const u8) Error!Re
             .reference = out_ref,
             .under_root = false,
             .manifest_hash = info.manifest_hash,
-            .fingerprint = packageFingerprint(a, io, &info.package, info.manifest_hash),
+            .fingerprint = packageFingerprint(&info.package, info.manifest_hash),
             .package = info.package,
         };
     }
@@ -198,19 +186,23 @@ fn resolvePath(a: std.mem.Allocator, io: std.Io, reference: []const u8) Error!Re
 
 /// True when `abs_path` is one of the package's recognized files (lora weights, ablation direction, or a
 /// decision-head file).
-fn packageOwnsFile(a: std.mem.Allocator, pkg: *const package_manifest.Package, abs_path: []const u8) bool {
-    if (pkg.lora) |lp| if (std.mem.eql(u8, lp.weights, abs_path)) return true;
+fn sameRealFile(io: std.Io, candidate: []const u8, abs_path: []const u8) bool {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = std.Io.Dir.cwd().realPathFile(io, candidate, &buf) catch return false;
+    return std.mem.eql(u8, buf[0..n], abs_path);
+}
+
+fn packageOwnsFile(io: std.Io, a: std.mem.Allocator, pkg: *const package_manifest.Package, abs_path: []const u8) bool {
+    if (pkg.lora) |lp| if (sameRealFile(io, lp.weights, abs_path)) return true;
     if (pkg.ablation) |ap| {
         const p = std.fs.path.join(a, &.{ ap.dir, "direction.safetensors" }) catch return false;
         defer a.free(p);
-        if (std.mem.eql(u8, p, abs_path)) return true;
+        if (sameRealFile(io, p, abs_path)) return true;
     }
     if (pkg.decision_head) |hp| {
-        for ([_][]const u8{ "joint_head_config.json", "joint_head.safetensors" }) |n| {
-            const p = std.fs.path.join(a, &.{ hp.dir, n }) catch return false;
-            defer a.free(p);
-            if (std.mem.eql(u8, p, abs_path)) return true;
-        }
+        const p = std.fs.path.join(a, &.{ hp.dir, "joint_head.safetensors" }) catch return false;
+        defer a.free(p);
+        if (sameRealFile(io, p, abs_path)) return true;
     }
     return false;
 }
@@ -220,70 +212,14 @@ const DirInfo = struct {
     package: package_manifest.Package,
 };
 
-/// Part-scoped functional hash: a package's identity is the part it is selected for, never the other
-/// parts (editing a decision head must not invalidate chat K/V; editing the LoRA must not change head slots).
-fn packageFunctionalHash(a: std.mem.Allocator, io: std.Io, pkg: *const package_manifest.Package) u64 {
-    var h = std.hash.Wyhash.init(0x7061676b);
+fn packageFingerprint(pkg: *const package_manifest.Package, fh: u64) lora_mod.AdapterFingerprint {
     if (pkg.lora) |lp| {
-        h.update("lora");
-        if (lp.scale) |sc| h.update(&std.mem.toBytes(sc)) else h.update("nos");
-        if (lora_mod.peekAdapterConfig(io, a, lp.weights)) |pc| h.update(&std.mem.toBytes(pc.digest)) else |_| {}
-        if (std.Io.Dir.cwd().statFile(io, lp.weights, .{})) |st| h.update(&std.mem.toBytes(st.size)) else |_| {}
-        h.update(std.fs.path.basename(lp.weights));
-        return h.final();
-    }
-    if (pkg.ablation) |ap| {
-        h.update("abl");
-        h.update(&std.mem.toBytes(ap.strength));
-        h.update(&std.mem.toBytes(ap.max_strength));
-        if (std.fs.path.join(a, &.{ ap.dir, "direction.safetensors" })) |p| {
-            defer a.free(p);
-            // Size and mtime identify the tensor without reading its body on every resolve/catalog.
-            if (std.Io.Dir.cwd().statFile(io, p, .{})) |st| {
-                h.update(&std.mem.toBytes(st.size));
-                h.update(&std.mem.toBytes(st.mtime.nanoseconds));
-            } else |_| {}
-        } else |_| {}
-        return h.final();
-    }
-    if (pkg.decision_head) |hp| {
-        h.update("head");
-        h.update(@tagName(hp.prompt));
-        h.update(&std.mem.toBytes(hp.max_length));
-        h.update(&std.mem.toBytes(hp.batch_window_us));
-        h.update(@tagName(hp.format));
-        if (std.fs.path.join(a, &.{ hp.dir, "joint_head_config.json" })) |p| {
-            defer a.free(p);
-            if (std.Io.Dir.cwd().statFile(io, p, .{})) |st| {
-                h.update(&std.mem.toBytes(st.size));
-                h.update(&std.mem.toBytes(st.mtime.nanoseconds));
-            } else |_| {}
-            if (std.Io.Dir.cwd().readFileAlloc(io, p, a, .limited(1 << 20))) |bytes| {
-                defer a.free(bytes);
-                var d: [32]u8 = undefined;
-                std.crypto.hash.sha2.Sha256.hash(bytes, &d, .{});
-                h.update(&d);
-            } else |_| {}
-        } else |_| {}
-        if (std.fs.path.join(a, &.{ hp.dir, "joint_head.safetensors" })) |p| {
-            defer a.free(p);
-            if (std.Io.Dir.cwd().statFile(io, p, .{})) |st| {
-                h.update(&std.mem.toBytes(st.size));
-                h.update(&std.mem.toBytes(st.mtime.nanoseconds));
-            } else |_| {}
-        } else |_| {}
-        return h.final();
-    }
-    return h.final();
-}
-
-fn packageFingerprint(a: std.mem.Allocator, io: std.Io, pkg: *const package_manifest.Package, fh: u64) lora_mod.AdapterFingerprint {
-    _ = a;
-    _ = io;
-    if (pkg.lora) |lp| {
-        // Same constructor `setLaunch` uses, so a launch adapter's fingerprint matches a fresh resolve.
-        const fp = lora_mod.currentAdapterFingerprint(lp.weights, fh);
-        if (fp.digest != 0) return fp;
+        var fp = lora_mod.currentAdapterFingerprint(lp.weights, fh);
+        if (fp.digest != 0) {
+            // The functional hash already covers every package part; avoid re-parsing the manifest here.
+            fp.manifest_file_hash = fh;
+            return fp;
+        }
     }
     return .{ .digest = 0, .mtime = 0, .manifest_hash = fh };
 }
@@ -307,18 +243,13 @@ fn detectDir(a: std.mem.Allocator, io: std.Io, dir_path: []const u8) Error!DirIn
 }
 
 fn detectFromManifest(a: std.mem.Allocator, io: std.Io, dir_path: []const u8, bytes: []const u8) Error!DirInfo {
-    // Every manifest shape goes through the token-preserving pre-check (UTF-8, duplicates, depth, metadata span).
-    package_manifest.precheckManifest(a, bytes) catch |e| switch (e) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.BadAdapterManifest => return error.BadAdapterManifest,
-    };
-    if (!package_manifest.isPackage(a, bytes)) return error.BadAdapterManifest;
     var pkg = package_manifest.parse(a, io, dir_path, bytes) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.BadAdapterManifest => return error.BadAdapterManifest,
     };
+    errdefer pkg.deinit(a);
     // The manifest default stays nullable: the loader derives the file's own scale when no default is declared.
-    return .{ .manifest_hash = packageFunctionalHash(a, io, &pkg), .package = pkg };
+    return .{ .manifest_hash = try lora_mod.packageFunctionalHash(a, io, &pkg), .package = pkg };
 }
 
 /// Readable entries under the adapter root (invalid entries skipped), sorted by name. Caller frees with `freeCatalog`.
@@ -339,12 +270,18 @@ pub fn catalog(a: std.mem.Allocator, io: std.Io) Error![]CatalogEntry {
         out.deinit(a);
     }
     var it = dir.iterate();
-    while (it.next(io) catch return out.toOwnedSlice(a) catch error.OutOfMemory) |entry| {
+    var malformed: usize = 0;
+    while (true) {
+        const maybe = it.next(io) catch {
+            log.warn("[adapters] catalog iteration stopped early\n", .{});
+            break;
+        };
+        const entry = maybe orelse break;
         if (!validName(entry.name)) continue;
         var res = resolve(a, io, entry.name) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
-                log.warn("[adapters] skipping malformed adapter '{s}'\n", .{entry.name});
+                malformed += 1;
                 continue;
             },
         };
@@ -361,7 +298,7 @@ pub fn catalog(a: std.mem.Allocator, io: std.Io) Error![]CatalogEntry {
         var head_max_length: ?u32 = null;
         var head_batch_window_us: ?u32 = null;
         var head_format: ?[]const u8 = null;
-        const p = if (res.package) |*pkg| pkg else continue;
+        const p = res.package.?;
         if (p.description) |d| {
             description = a.dupe(u8, d) catch {
                 a.free(name);
@@ -388,6 +325,7 @@ pub fn catalog(a: std.mem.Allocator, io: std.Io) Error![]CatalogEntry {
             return error.OutOfMemory;
         };
     }
+    if (malformed > 0) log.warn("[adapters] skipped {d} malformed adapter(s)\n", .{malformed});
     const items = out.toOwnedSlice(a) catch return error.OutOfMemory;
     std.mem.sort(CatalogEntry, items, {}, struct {
         fn lt(_: void, x: CatalogEntry, y: CatalogEntry) bool {
@@ -403,6 +341,126 @@ pub fn freeCatalog(a: std.mem.Allocator, entries: []const CatalogEntry) void {
         a.free(e.name);
     }
     a.free(entries);
+}
+
+fn hashLiteral(text: []const u8) u64 {
+    var h = std.hash.Wyhash.init(0x6c69_7465_7261_6c);
+    h.update(text);
+    return h.final();
+}
+
+fn hashTree(io: std.Io, a: std.mem.Allocator, root_real: []const u8, path: []const u8, depth: usize, visited: *std.StringHashMap(void)) u64 {
+    if (depth > 32) return hashLiteral("deep");
+    var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const real = realPathDir(io, path, &real_buf) catch return hashLiteral("unreadable");
+    if (!package_manifest.contained(root_real, real) and !std.mem.eql(u8, root_real, real)) return hashLiteral("outside");
+    const key = a.dupe(u8, real) catch return hashLiteral("oom");
+    if (visited.contains(real)) {
+        a.free(key);
+        return hashLiteral("visited");
+    }
+    visited.put(key, {}) catch {
+        a.free(key);
+        return hashLiteral("oom");
+    };
+    defer {
+        _ = visited.remove(real);
+        a.free(key);
+    }
+    var dir = std.Io.Dir.openDirAbsolute(io, path, .{ .iterate = true }) catch return hashLiteral("unreadable");
+    defer dir.close(io);
+    var acc: u64 = 0;
+    var count: usize = 0;
+    var it = dir.iterate();
+    while (true) {
+        const maybe = it.next(io) catch break;
+        const entry = maybe orelse break;
+        acc ^= hashEntry(io, a, root_real, path, entry.name, depth, visited);
+        count += 1;
+    }
+    var out = std.hash.Wyhash.init(0x6469_7268_6173_68);
+    out.update(&std.mem.toBytes(acc));
+    out.update(&std.mem.toBytes(count));
+    return out.final();
+}
+
+fn hashEntry(io: std.Io, a: std.mem.Allocator, root_real: []const u8, path: []const u8, name: []const u8, depth: usize, visited: *std.StringHashMap(void)) u64 {
+    var h = std.hash.Wyhash.init(0x656e_7472_7921);
+    h.update(name);
+    const child = std.fs.path.join(a, &.{ path, name }) catch return h.final();
+    defer a.free(child);
+    const st = std.Io.Dir.cwd().statFile(io, child, .{ .follow_symlinks = false }) catch {
+        h.update("missing");
+        return h.final();
+    };
+    h.update(@tagName(st.kind));
+    h.update(&std.mem.toBytes(st.size));
+    h.update(&std.mem.toBytes(st.mtime.nanoseconds));
+    h.update(&std.mem.toBytes(st.ctime.nanoseconds));
+    if (st.kind == .sym_link) {
+        var target_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const target_n = std.Io.Dir.cwd().realPathFile(io, child, &target_buf) catch {
+            h.update("dangling");
+            return h.final();
+        };
+        const target = target_buf[0..target_n];
+        h.update(target);
+        if (!package_manifest.contained(root_real, target) and !std.mem.eql(u8, root_real, target)) {
+            h.update("outside");
+            return h.final();
+        }
+        const target_st = std.Io.Dir.cwd().statFile(io, target, .{}) catch {
+            h.update("dangling");
+            return h.final();
+        };
+        h.update(@tagName(target_st.kind));
+        h.update(&std.mem.toBytes(target_st.size));
+        h.update(&std.mem.toBytes(target_st.mtime.nanoseconds));
+        h.update(&std.mem.toBytes(target_st.ctime.nanoseconds));
+        if (target_st.kind == .directory) {
+            const sub = hashTree(io, a, root_real, target, depth + 1, visited);
+            h.update(&std.mem.toBytes(sub));
+        }
+    } else if (st.kind == .directory) {
+        const sub = hashTree(io, a, root_real, child, depth + 1, visited);
+        h.update(&std.mem.toBytes(sub));
+    }
+    return h.final();
+}
+
+/// A deterministic, order-independent stamp of the adapter root and every entry tree, for catalog memoization.
+pub fn catalogStamp(io: std.Io) u64 {
+    const a = std.heap.c_allocator;
+    const root = rootPath(a) catch return 0;
+    defer a.free(root);
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_real = realPathDir(io, root, &root_buf) catch return 0;
+    var h = std.hash.Wyhash.init(0x6361_7461_6c6f_6731);
+    h.update(root_real);
+    const root_st = std.Io.Dir.cwd().statFile(io, root_real, .{}) catch return 0;
+    h.update(&std.mem.toBytes(root_st.mtime.nanoseconds));
+    h.update(&std.mem.toBytes(root_st.size));
+    var visited = std.StringHashMap(void).init(a);
+    defer {
+        var kit = visited.keyIterator();
+        while (kit.next()) |key| a.free(key.*);
+        visited.deinit();
+    }
+    var dir = std.Io.Dir.openDirAbsolute(io, root_real, .{ .iterate = true }) catch return h.final();
+    defer dir.close(io);
+    var acc: u64 = 0;
+    var count: usize = 0;
+    var it = dir.iterate();
+    while (true) {
+        const maybe = it.next(io) catch break;
+        const entry = maybe orelse break;
+        if (!validName(entry.name)) continue;
+        acc ^= hashEntry(io, a, root_real, root_real, entry.name, 1, &visited);
+        count += 1;
+    }
+    h.update(&std.mem.toBytes(acc));
+    h.update(&std.mem.toBytes(count));
+    return h.final();
 }
 
 // ── tests ──
@@ -503,7 +561,7 @@ test "adapter resolve: package lora defaults and bare or legacy dirs refused" {
     try writeFile(d0, "adapter_model.safetensors", "stub");
     try testing.expectError(error.BadAdapterManifest, resolve(testing.allocator, testing.io, "bare"));
 
-    // A package whose lora part omits defaults.scale takes the PEFT config's net scale.
+    // A package whose lora part omits defaults.scale keeps the manifest field null; the loader derives the file scale.
     const d1 = try makeDir(base, "plain");
     defer testing.allocator.free(d1);
     try writeTestLoraDir(testing.allocator, d1, null);
@@ -511,7 +569,7 @@ test "adapter resolve: package lora defaults and bare or legacy dirs refused" {
     defer r1.deinit(testing.allocator);
     try testing.expect(r1.under_root);
     try testing.expect(r1.package != null and r1.package.?.lora != null);
-    try testing.expect(r1.package.?.lora.?.scale != null);
+    try testing.expect(r1.package.?.lora.?.scale == null);
     try testing.expect(r1.manifest_hash != 0);
 
     const d2 = try makeDir(base, "scaled");
@@ -675,10 +733,10 @@ test "adapter catalog lists valid root entries only, sorted" {
 }
 
 test "adapter containment accepts a filesystem root that ends in the separator" {
-    try testing.expect(contained("/", "/omp"));
-    try testing.expect(contained("/tmp/", "/tmp/x"));
-    try testing.expect(!contained("/", "/"));
-    try testing.expect(!contained("/tmp/", "/tmpx"));
+    try testing.expect(package_manifest.contained("/", "/omp"));
+    try testing.expect(package_manifest.contained("/tmp/", "/tmp/x"));
+    try testing.expect(!package_manifest.contained("/", "/"));
+    try testing.expect(!package_manifest.contained("/tmp/", "/tmpx"));
 }
 
 
@@ -705,6 +763,8 @@ test "absolute safetensors paths resolve through the parent package manifest" {
     try testing.expect(by_file.package != null);
     try testing.expectEqual(@as(?f32, 2.5), by_file.package.?.lora.?.scale);
     try testing.expectEqual(by_name.manifest_hash, by_file.manifest_hash);
+    try testing.expect(by_name.fingerprint.eql(by_file.fingerprint));
+    try testing.expect(by_name.fingerprint.eql(try lora_mod.packageAwareFingerprint(lora_file, by_name.manifest_hash)));
     try testing.expect(!by_file.under_root);
     const m_edited = try testPackageManifest(testing.allocator, "\"lora\":{\"dir\":\".\",\"defaults\":{\"scale\":1.25}}");
     defer testing.allocator.free(m_edited);
@@ -713,8 +773,6 @@ test "absolute safetensors paths resolve through the parent package manifest" {
     defer edited.deinit(testing.allocator);
     try testing.expectEqual(@as(?f32, 1.25), edited.package.?.lora.?.scale);
     try testing.expect(edited.manifest_hash != by_file.manifest_hash);
-    try testing.expect(by_name.fingerprint.eql(by_file.fingerprint));
-    try testing.expect(by_name.fingerprint.eql(lora_mod.currentAdapterFingerprint(lora_file, by_name.manifest_hash)));
     try testing.expect(!edited.fingerprint.eql(by_file.fingerprint));
     const abl_dir = try makeDir(base, "example-ablation");
     defer testing.allocator.free(abl_dir);
@@ -776,4 +834,102 @@ test "adapter packages only: a bare directory refuses; the lora file layouts res
     const two_file = try std.fs.path.join(testing.allocator, &.{ two_dir, "a.safetensors" });
     defer testing.allocator.free(two_file);
     try testing.expectError(error.BadAdapterManifest, resolve(testing.allocator, testing.io, two_file));
+}
+
+test "adapter resolve: symlinked part file resolves by name and absolute path" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    const base_z = try testing.allocator.dupeSentinel(u8, base, 0);
+    defer testing.allocator.free(base_z);
+    const over = env.override(.MLX_SERVE_ADAPTERS_DIR, base_z.ptr);
+    defer over.restore();
+    const pkg = try makeDir(base, "symlink_pkg");
+    defer testing.allocator.free(pkg);
+    const lora_dir = try makeDir(pkg, "lora");
+    defer testing.allocator.free(lora_dir);
+    try writeFile(lora_dir, "adapter_config.json", peft_cfg);
+    try writeFile(lora_dir, "real.safetensors", "stub");
+    try tmp.dir.symLink(testing.io, "real.safetensors", "symlink_pkg/lora/adapter_model.safetensors", .{});
+    const m = try testPackageManifest(testing.allocator, "\"lora\":{\"dir\":\"lora\"}");
+    defer testing.allocator.free(m);
+    try writeFile(pkg, "manifest.json", m);
+    var by_name = try resolve(testing.allocator, testing.io, "symlink_pkg");
+    defer by_name.deinit(testing.allocator);
+    const link_file = try std.fs.path.join(testing.allocator, &.{ lora_dir, "adapter_model.safetensors" });
+    defer testing.allocator.free(link_file);
+    var by_file = try resolve(testing.allocator, testing.io, link_file);
+    defer by_file.deinit(testing.allocator);
+    try testing.expectEqual(by_name.manifest_hash, by_file.manifest_hash);
+    try testing.expect(by_name.fingerprint.eql(by_file.fingerprint));
+}
+
+test "adapter resolve: in-package symlinked manifest resolves and registers" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    const base_z = try testing.allocator.dupeSentinel(u8, base, 0);
+    defer testing.allocator.free(base_z);
+    const over = env.override(.MLX_SERVE_ADAPTERS_DIR, base_z.ptr);
+    defer over.restore();
+    const pkg = try makeDir(base, "symlink_manifest");
+    defer testing.allocator.free(pkg);
+    try writeFile(pkg, "adapter_config.json", peft_cfg);
+    try writeFile(pkg, "adapter_model.safetensors", "stub");
+    const m = try testPackageManifest(testing.allocator, "\"lora\":{\"dir\":\".\"}");
+    defer testing.allocator.free(m);
+    try writeFile(pkg, "real_manifest.json", m);
+    try tmp.dir.symLink(testing.io, "real_manifest.json", "symlink_manifest/manifest.json", .{});
+    var r = try resolve(testing.allocator, testing.io, "symlink_manifest");
+    defer r.deinit(testing.allocator);
+    try testing.expect(r.package != null);
+    const id = try lora_mod.registerRuntimeAdapter(pkg, null, r.manifest_hash, "symlink_manifest");
+    lora_mod.releaseRuntimeRegistration(id);
+}
+
+test "adapter catalog stamp terminates on symlink cycles" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    const base_z = try testing.allocator.dupeSentinel(u8, base, 0);
+    defer testing.allocator.free(base_z);
+    const over = env.override(.MLX_SERVE_ADAPTERS_DIR, base_z.ptr);
+    defer over.restore();
+    const alpha = try makeDir(base, "alpha");
+    defer testing.allocator.free(alpha);
+    try writeTestLoraDir(testing.allocator, alpha, null);
+    try tmp.dir.symLink(testing.io, ".", "alpha/loop", .{});
+    try tmp.dir.symLink(testing.io, ".", "alpha/loop2", .{});
+    const s1 = catalogStamp(testing.io);
+    const s2 = catalogStamp(testing.io);
+    try testing.expect(s1 != 0);
+    try testing.expectEqual(s1, s2);
+}
+
+test "adapter catalog stamp is deterministic with shared symlink targets" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    const base_z = try testing.allocator.dupeSentinel(u8, base, 0);
+    defer testing.allocator.free(base_z);
+    const over = env.override(.MLX_SERVE_ADAPTERS_DIR, base_z.ptr);
+    defer over.restore();
+    const alpha = try makeDir(base, "alpha");
+    defer testing.allocator.free(alpha);
+    try writeTestLoraDir(testing.allocator, alpha, null);
+    const sub = try makeDir(alpha, "sub");
+    defer testing.allocator.free(sub);
+    try writeFile(sub, "x.txt", "a");
+    try tmp.dir.symLink(testing.io, "sub", "alpha/link1", .{});
+    try tmp.dir.symLink(testing.io, "sub", "alpha/link2", .{});
+    const s1 = catalogStamp(testing.io);
+    const s2 = catalogStamp(testing.io);
+    try testing.expectEqual(s1, s2);
+    try writeFile(sub, "x.txt", "bb");
+    const s3 = catalogStamp(testing.io);
+    try testing.expect(s3 != s1);
 }

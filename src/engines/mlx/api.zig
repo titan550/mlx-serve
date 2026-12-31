@@ -202,6 +202,7 @@ fn decisionAdapterHead(lm: *const LoadedModel, adapter_id: u64, out: *host.Decis
     if (!v.isOk()) return hookErrName(v.why.slice());
     if (ref.at) |p| out.at = @as(*const mlx.mlx_array, @ptrCast(@alignCast(p))).*;
     if (ref.bt) |p| out.bt = @as(*const mlx.mlx_array, @ptrCast(@alignCast(p))).*;
+    out.scale = ref.scale;
     return null;
 }
 

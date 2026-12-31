@@ -121,13 +121,8 @@ fn routeExists(path: []const u8) bool {
     return false;
 }
 
-/// The LoRA gate's refusals as pure predicates: the router composes them with route and body facts,
-/// and tests pin each one without a connection.
-pub fn loraRouteRefusal(lora_route: bool, no_adapter_route: bool, has_lora_key: bool) ?[]const u8 {
-    if (!lora_route and no_adapter_route and has_lora_key) return "this route does not apply LoRA adapters";
-    return null;
-}
-
+/// The media LoRA gate's refusal as a pure predicate: the router composes it with route and body facts,
+/// and tests pin it without a connection.
 pub fn singularLoraRefusal(post: bool, media_json_route: bool, json_body: bool, has_singular_key: bool) ?[]const u8 {
     if (post and media_json_route and json_body and has_singular_key) return "this route does not apply a singular LoRA adapter";
     return null;
@@ -165,6 +160,18 @@ fn resolveLaunchFresh(
         error.OutOfMemory => return error.OutOfMemory,
         error.AdapterNotFound => {
             try sendRequestRefusal(allocator, stream, path, 400, "AdapterNotFound", "the selected launch adapter was not found");
+            return null;
+        },
+        error.InvalidAdapterRoot => {
+            try sendRequestRefusal(allocator, stream, path, 400, "BadAdapters", "the adapter root is invalid");
+            return null;
+        },
+        error.AdapterOutsideRoot => {
+            try sendRequestRefusal(allocator, stream, path, 400, "AdapterPathEscape", "the selected launch adapter resolves outside the adapter root");
+            return null;
+        },
+        error.BadAdapterName => {
+            try sendRequestRefusal(allocator, stream, path, 400, "BadAdapters", "the selected launch adapter name is invalid");
             return null;
         },
         else => {
@@ -817,7 +824,6 @@ pub fn handleConnection(
     stream.fallback_from = null;
     stream.cache_namespace = null;
     stream.cache_reuse_stale = null;
-    stream.adapter_base_epoch = null;
     stream.decision_head = null;
     switch (resolveRequestModelId(registry, &request_model.g_model_aliases, requested_model_id, path)) {
         .id => |id| requested_model_id = id,
@@ -850,12 +856,6 @@ pub fn handleConnection(
     // Transcriptions submit no adapter id, so adapters there would register an adapter nobody applies.
     const decision_post = decisionPostRoute(method, path);
     const lora_route = adapterBlockRoute(method, path);
-    // A route that cannot apply an adapter must refuse the field, not silently ignore it.
-    const no_adapter_route = isRoute(path, "/v1/embeddings") or isRoute(path, "/api/embed") or isRoute(path, "/api/embeddings") or
-        isRoute(path, "/v1/audio/transcriptions") or isRoute(path, "/v1/audio/speech") or
-        isRoute(path, "/v1/cache/export") or isRoute(path, "/v1/cache/import") or
-        isRoute(path, "/tokenize") or isRoute(path, "/detokenize") or isRoute(path, "/v1/models") or isRoute(path, "/props") or
-        (!std.mem.eql(u8, method, "POST") and (isRoute(path, "/v1/decisions") or isRoute(path, "/v1/systemone") or isRoute(path, "/v1/responses")));
     // Non-loopback adapter fields are 403 on every route (media plural/singular grammar keeps its own rules).
     if (!lora_route and !adapter_loopback) {
         if (adapter_keys.adapters or (adapter_keys.lora and !adapter_keys.lora_plural and !media_json_route and adapter_request_mod.hasNonNullLoraFields(adapter_arena.allocator(), request_body))) {
@@ -866,11 +866,6 @@ pub fn handleConnection(
             try sendRequestRefusal(allocator, stream, path, 403, "LoraPathsLocalOnly", "LoRA paths are served only to this machine");
             return;
         }
-    }
-    const has_lora_fields = if (!lora_route and no_adapter_route and adapter_keys.lora) adapter_request_mod.hasNonNullLoraFields(adapter_arena.allocator(), request_body) else false;
-    if (loraRouteRefusal(lora_route, no_adapter_route, has_lora_fields)) |msg| {
-        try sendRequestRefusal(allocator, stream, path, 400, "UnsupportedAdapterKindOnRoute", msg);
-        return;
     }
     // Media routes own the plural grammar: a singular field on a JSON body is refused, never silently
     // ignored. A multipart body is translated first (the edits handler checks its JSON form).
@@ -916,6 +911,10 @@ pub fn handleConnection(
                 }
                 return;
             }
+            if (adapter_keys.ablation) {
+                try sendRequestRefusal(allocator, stream, path, 400, "BadAdapters", "the raw ablation request field was removed; select an ablation package with adapters");
+                return;
+            }
             if (adapter_keys.cache) {
                 try sendRequestRefusal(allocator, stream, path, 400, "CachePolicyNotServed", "cache policy is not served on decisions routes");
                 return;
@@ -940,17 +939,6 @@ pub fn handleConnection(
                     return;
                 },
             }
-        }
-    } else {
-        // Media routes keep their plural `lora_paths` grammar; the new text fields are refused there and everywhere
-        // else that does not apply adapters.
-        if (adapter_keys.adapters) {
-            try sendRequestRefusal(allocator, stream, path, 400, "UnsupportedAdapterKindOnRoute", "this route does not apply adapters");
-            return;
-        }
-        if (adapter_keys.cache) {
-            try sendRequestRefusal(allocator, stream, path, 400, "CachePolicyNotServed", "cache policy is not served on this route");
-            return;
         }
     }
     for (adapter_req.entries[0..adapter_req.count]) |ae| {
@@ -1169,6 +1157,18 @@ pub fn handleConnection(
     const launch_single = launch_view.single;
     const per_request_log = if (lm.config) |cfg| if (cfg.plugin) |b| b.parsed.caps.lora_per_request else false else false;
     const launch_applies = launch_single != null and (!per_request_log or (decision_post and !adapter_req.present));
+    // A per-request chat default that omits adapters still inherits the launch head delta: validate its pin and
+    // reject a changed package instead of serving a stale head. Explicit base/package requests skip this.
+    const inherits_launch = launch_single != null and !adapter_req.present and stream.adapter_id == 0;
+    if (inherits_launch and !launch_applies) {
+        const s = launch_single.?;
+        const ref = if (s.reference.len > 0) s.reference else s.path;
+        const fresh = (try resolveLaunchFresh(allocator, stream, path, adapter_io, adapter_arena.allocator(), lm, ref, s.scale_override)) orelse return;
+        if (!s.fingerprint.eql(fresh.fingerprint) or !std.meta.eql(fresh.scale, s.scale)) {
+            try sendRequestRefusal(allocator, stream, path, 400, "AdapterReloadRequired", "the launch adapter changed on disk; restart or reload the model");
+            return;
+        }
+    }
     // The decision head resolves package -> selected launch adapter -> model-level/bundled head. Stamped
     // before launch re-resolution so an alias module is still identified by its launch id.
     if (decision_post and lm.config != null and lm.media_plugin == null and lm.transformer != null and
@@ -1211,7 +1211,7 @@ pub fn handleConnection(
             if (m.id != stream.adapter_id) continue;
             const ref = if (m.reference.len > 0) m.reference else m.path;
             const fresh = (try resolveLaunchFresh(allocator, stream, path, adapter_io, adapter_arena.allocator(), lm, ref, m.scale_override)) orelse return;
-            const changed = !m.fingerprint.eql(fresh.fingerprint) or fresh.manifest_hash != m.manifest_hash or !std.meta.eql(fresh.scale, m.scale);
+            const changed = !m.fingerprint.eql(fresh.fingerprint) or !std.meta.eql(fresh.scale, m.scale);
             if (changed) {
                 if (!per_request_log) {
                     try sendRequestRefusal(allocator, stream, path, 400, "AdapterReloadRequired", "the launch adapter changed on disk; reload the model to apply it");
@@ -1219,7 +1219,7 @@ pub fn handleConnection(
                 }
                 stream.adapter_id = lora_w.registerRuntimeAdapter(fresh.path, fresh.scale, fresh.manifest_hash, if (m.reference.len > 0) m.reference else fresh.reference) catch |err| switch (err) {
                     error.TooManyAdapters => {
-                        try sendErrorResponse(allocator, stream, "503 Service Unavailable", "service_unavailable", "Too many runtime LoRA adapters are registered.", 503);
+                        try @import("errors.zig").sendErrorResponseWithReason(allocator, stream, "503 Service Unavailable", "server_error", "Too many runtime LoRA adapters are registered.", 503, "TooManyAdapters");
                         return;
                     },
                     error.AdapterIdentityUnavailable => {
@@ -1237,11 +1237,11 @@ pub fn handleConnection(
             }
         }
     }
-    if (pending_lora == null and adapter_req.lora() == null and launch_applies) {
+    if (pending_lora == null and adapter_req.lora() == null and launch_applies and stream.adapter_id == 0) {
         if (launch_single) |s| {
             const ref = if (s.reference.len > 0) s.reference else s.path;
             const fresh = (try resolveLaunchFresh(allocator, stream, path, adapter_io, adapter_arena.allocator(), lm, ref, s.scale_override)) orelse return;
-            const changed = !s.fingerprint.eql(fresh.fingerprint) or fresh.manifest_hash != s.manifest_hash or !std.meta.eql(fresh.scale, s.scale);
+            const changed = !s.fingerprint.eql(fresh.fingerprint) or !std.meta.eql(fresh.scale, s.scale);
             if (changed) {
                 if (!per_request_log) {
                     try sendRequestRefusal(allocator, stream, path, 400, "AdapterReloadRequired", "the launch adapter changed on disk; reload the model to apply it");
@@ -1249,7 +1249,7 @@ pub fn handleConnection(
                 }
                 stream.adapter_id = lora_w.registerRuntimeAdapter(fresh.path, fresh.scale, fresh.manifest_hash, if (s.reference.len > 0) s.reference else fresh.reference) catch |err| switch (err) {
                     error.TooManyAdapters => {
-                        try sendErrorResponse(allocator, stream, "503 Service Unavailable", "service_unavailable", "Too many runtime LoRA adapters are registered.", 503);
+                        try @import("errors.zig").sendErrorResponseWithReason(allocator, stream, "503 Service Unavailable", "server_error", "Too many runtime LoRA adapters are registered.", 503, "TooManyAdapters");
                         return;
                     },
                     error.AdapterIdentityUnavailable => {
@@ -1282,12 +1282,14 @@ pub fn handleConnection(
                 std.mem.eql(u8, launch_w.?, req_w.?)
             else
                 std.mem.eql(u8, s.path, p.path);
-            if (same_path and s.manifest_hash == p.manifest_hash and std.meta.eql(s.scale, p.scale) and s.fingerprint.eql(p.fingerprint))
-                launch_id = lora_w.launchAdapterId(lm.path);
+            if (same_path and std.meta.eql(s.scale, p.scale) and s.fingerprint.eql(p.fingerprint)) {
+                const lid = lora_w.launchAdapterId(lm.path);
+                if (lid != 0) launch_id = lid;
+            }
         }
         stream.adapter_id = launch_id orelse (lora_w.registerRuntimeAdapter(p.path, p.scale, p.manifest_hash, p.reference) catch |err| switch (err) {
             error.TooManyAdapters => {
-                try sendErrorResponse(allocator, stream, "503 Service Unavailable", "service_unavailable", "Too many runtime LoRA adapters are registered.", 503);
+                try @import("errors.zig").sendErrorResponseWithReason(allocator, stream, "503 Service Unavailable", "server_error", "Too many runtime LoRA adapters are registered.", 503, "TooManyAdapters");
                 return;
             },
             error.AdapterIdentityUnavailable => {
@@ -1301,7 +1303,6 @@ pub fn handleConnection(
         });
         if (launch_id == null) registered_runtime = stream.adapter_id;
     }
-    if (lora_route) stream.adapter_base_epoch = lora_w.adapterCacheEpoch(0);
     if (lora_route) {
         var lora_buf: [192]u8 = undefined;
         const lora_desc: []const u8 = if (adapter_req.lora()) |le|
@@ -1322,7 +1323,7 @@ pub fn handleConnection(
                 break :blk (std.fmt.bufPrint(&lora_buf, "lora:{s}", .{sname}) catch "lora:launch");
             }
             break :blk "lora:base";
-        } else if (adapter_req.present or pending_lora != null) "lora:base" else "lora:base";
+        } else "lora:base";
         var abl_buf: [160]u8 = undefined;
         const abl_desc: []const u8 = if (adapter_req.ablation()) |ae|
             (std.fmt.bufPrint(&abl_buf, "ablation:{s} strength={d:.3}", .{ ae.resolved.name, ae.strength }) catch "ablation")
@@ -1648,11 +1649,7 @@ test "/health answers warming while start-up work is owed, ok once none is left"
     try std.testing.expectEqualStrings("{\"status\":\"gpu context lost\"}", healthReply(true, 0).body);
 }
 
-test "LoRA gate: a no-adapter route refuses a LoRA field, a media JSON route refuses a singular one, a name and a path conflict" {
-    try std.testing.expect(loraRouteRefusal(false, true, true) != null);
-    try std.testing.expect(loraRouteRefusal(true, true, true) == null);
-    try std.testing.expect(loraRouteRefusal(false, true, false) == null);
-    try std.testing.expect(loraRouteRefusal(false, false, true) == null);
+test "LoRA gate: a media JSON route refuses a singular LoRA field, a name and a path conflict" {
     try std.testing.expect(singularLoraRefusal(true, true, true, true) != null);
     try std.testing.expect(singularLoraRefusal(false, true, true, true) == null);
     try std.testing.expect(singularLoraRefusal(true, false, true, true) == null);

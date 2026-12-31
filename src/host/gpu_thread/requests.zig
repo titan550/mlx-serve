@@ -148,7 +148,7 @@ pub const GenRequest = struct {
     /// The selected head directory's hash: a model can keep a model-level head and an adapter head warm,
     /// so the cold/warm bill names the selected head.
     head_dir_hash: u64 = 0,
-    /// The selected head files' (mtime, size) stamp: an in-place config edit makes the slot cold again.
+    /// The selected head files' content hash: an in-place config or weight edit makes the slot cold again.
     head_stamp_key: u64 = 0,
     /// The selected head dir (borrowed for the request's life): the runner re-stats it at run so a
     /// config edit between submit and run reserves the reload.
@@ -166,8 +166,8 @@ pub const GenRequest = struct {
 pub const DecisionMergeKey = struct {
     model_fingerprint: u64 = 0,
     adapter_identity: u64 = 0,
-    /// The head files' stamp (mtime, size): the content-hash slot key is deferred (tracked); the field
-    /// is a stamp, not a content hash, and byte-identical heads in different dirs do not merge yet.
+    /// The head files' content hash: catches same-stamp rewrites; byte-identical heads in different dirs
+    /// still do not merge because `head_dir_hash` stays part of the key.
     head_stamp_key: u64 = 0,
     head_dir_hash: u64 = 0,
     head_format: u8 = 0,

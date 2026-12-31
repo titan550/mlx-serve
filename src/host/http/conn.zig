@@ -109,8 +109,6 @@ pub const Conn = struct {
     adapter_id: u64 = 0,
     /// Whether this request named adapters itself (`adapters`, including `[]` to force the base model).
     adapter_explicit: bool = false,
-    /// Base-namespace epoch captured when the adapter identity was resolved for this request.
-    adapter_base_epoch: ?u64 = null,
     /// The decision head this request resolved (`/v1/decisions`, `/v1/systemone`), stamped by the router
     /// after adapter resolution; null on every other route and when the route resolved no head.
     decision_head: ?DecisionHead = null,
@@ -143,6 +141,12 @@ pub const Conn = struct {
         c.io = io;
         c.client = .other;
         c.priority = false;
+        c.adapter_id = 0;
+        c.adapter_explicit = false;
+        c.decision_head = null;
+        c.kv_reuse_stale = false;
+        c.cache_namespace = null;
+        c.cache_reuse_stale = null;
         c.clearAblation();
         tuneSocket(stream.socket.handle);
         c.write_state = stream.writer(io, &c.write_buf);

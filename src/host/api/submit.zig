@@ -107,7 +107,6 @@ pub fn nonStreamingViaScheduler(
         .cache_shared = if (conn) |c| c.cache_namespace else null,
         .ablation = if (conn) |c| c.ablation else null,
         .adapter_id = if (conn) |c| c.adapter_id else 0,
-        .adapter_base_epoch = if (conn) |c| c.adapter_base_epoch else null,
         .glp = if (conn) |c| c.glp else false,
         .mrope_pos = mrope.pos,
         .mrope_total = mrope.total,

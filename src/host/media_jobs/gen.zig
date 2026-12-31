@@ -1036,58 +1036,6 @@ pub fn parseLoraFields(
     return n;
 }
 
-/// Whether a JSON body carries any LoRA field at its top level, without materialising a Value tree: a string
-/// is a key only where it follows `{` or `,`, so conversation text spelling a field name is not mistaken for one.
-/// This is the ROUTE gate (refuse the field on a route that cannot apply it); `scanTopLevelLoraKey` is the
-/// stricter media-grammar reader, which also decodes escapes and ignores a key naming nothing.
-pub fn hasTopLevelLoraKey(body: []const u8) bool {
-    var depth: usize = 0;
-    var in_string = false;
-    var escape = false;
-    var key_start: ?usize = null;
-    var i: usize = 0;
-    while (i < body.len) : (i += 1) {
-        const c = body[i];
-        if (in_string) {
-            if (escape) {
-                escape = false;
-                continue;
-            }
-            if (c == '\\') {
-                escape = true;
-                continue;
-            }
-            if (c == '"') {
-                in_string = false;
-                if (depth == 1 and key_start != null) {
-                    const key = body[key_start.?..i];
-                    var j = i + 1;
-                    while (j < body.len and (body[j] == ' ' or body[j] == '\t' or body[j] == '\n' or body[j] == '\r')) j += 1;
-                    if (j < body.len and body[j] == ':') {
-                        if (keyEquals(key, "lora_path") or keyEquals(key, "lora_paths") or
-                            keyEquals(key, "lora_scale") or keyEquals(key, "lora_scales")) return true;
-                    }
-                    key_start = null;
-                }
-            }
-            continue;
-        }
-        switch (c) {
-            '"' => {
-                in_string = true;
-                escape = false;
-                if (depth == 1) key_start = i + 1;
-            },
-            '{', '[' => depth += 1,
-            '}', ']' => {
-                if (depth > 0) depth -= 1;
-            },
-            else => {},
-        }
-    }
-    return false;
-}
-
 /// Whether a JSON key's raw bytes name `target`, decoding `\uXXXX` escapes first. The decoded key
 /// lives in a 64-byte buffer: a longer key truncates and reads as not equal. Every `lora_*` target is far
 /// shorter, so the bound is safe for this scanner.
@@ -1138,7 +1086,7 @@ fn tokenEnd(value: []const u8, end: usize) bool {
     return c == ',' or c == '}' or c == ']';
 }
 
-fn scanTopLevelLoraKey(body: []const u8, singular: bool) bool {
+fn scanTopLevelLoraKey(body: []const u8) bool {
     var depth: usize = 0;
     var in_string = false;
     var escape = false;
@@ -1169,8 +1117,8 @@ fn scanTopLevelLoraKey(body: []const u8, singular: bool) bool {
                         while (v < body.len and (body[v] == ' ' or body[v] == '\t' or body[v] == '\n' or body[v] == '\r')) v += 1;
                         const names_none = namesNothing(body[v..]);
                         if (!names_none) {
-                            const path_key = keyEquals(key, "lora_path") or (!singular and keyEquals(key, "lora_paths"));
-                            const scale_key = keyEquals(key, "lora_scale") or (!singular and keyEquals(key, "lora_scales"));
+                            const path_key = keyEquals(key, "lora_path");
+                            const scale_key = keyEquals(key, "lora_scale");
                             if (path_key or scale_key) return true;
                         }
                     }
@@ -1195,97 +1143,9 @@ fn scanTopLevelLoraKey(body: []const u8, singular: bool) bool {
     return false;
 }
 
-pub fn hasTopLevelLoraKeyScanned(body: []const u8) bool {
-    return scanTopLevelLoraKey(body, false);
-}
-
 /// Whether a JSON body carries a SINGULAR LoRA key (`lora_path`/`lora_scale`) at its top level.
 pub fn hasTopLevelSingularLoraKeyScanned(body: []const u8) bool {
-    return scanTopLevelLoraKey(body, true);
-}
-
-/// The text surfaces' LoRA fields: the body parsed as JSON, read only at its TOP level. A raw scanner would
-/// match a prompt that spells `"lora_path"` and steer or refuse a legitimate request.
-pub fn parseLoraFieldsJson(
-    allocator: std.mem.Allocator,
-    body: []const u8,
-    path_bufs: *[lora_mod.MAX_LORAS][]u8,
-    scale_buf: *[lora_mod.MAX_LORAS]f32,
-    local: bool,
-    scale_specified: *bool,
-) LoraFieldsError!usize {
-    scale_specified.* = false;
-    // A body-less route (a WebSocket upgrade) carries no fields; most bodies name no LoRA at all, so a
-    // top-level key scan skips the full parse on the router thread. A prompt that merely spells a LoRA key
-    // sits inside a string and is not a field.
-    if (std.mem.trim(u8, body, " \t\r\n").len == 0) return 0;
-    if (!hasTopLevelLoraKey(body)) return 0;
-    // A malformed body is the handler's to refuse: no LoRA fields, not a LoRA-specific 400.
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch return 0;
-    defer parsed.deinit();
-    if (parsed.value != .object) return 0;
-    const o = parsed.value.object;
-    var n: usize = 0;
-    errdefer for (path_bufs[0..n]) |p| allocator.free(p);
-    // Both forms name adapters: an ambiguous body is refused, never one silently dropped.
-    if (o.get("lora_paths") != null and o.get("lora_path") != null) return error.BadLoraPathsJson;
-    if (o.get("lora_paths")) |v| {
-        if (v != .array) return error.BadLoraPathsJson;
-        for (v.array.items) |item| {
-            if (item != .string) return error.BadLoraPathsJson;
-            if (n >= lora_mod.MAX_LORAS) return error.TooManyLoraPaths;
-            path_bufs[n] = try allocator.dupe(u8, item.string);
-            n += 1;
-        }
-        // A specified but empty list names no adapter: refuse it rather than serve the base silently.
-        if (n == 0) return error.BadLoraPathsJson;
-    } else if (o.get("lora_path")) |v| {
-        if (v != .string) return error.BadLoraPathsJson;
-        path_bufs[0] = try allocator.dupe(u8, v.string);
-        n = 1;
-    }
-    if (n == 0) {
-        // A scale with no adapter path names nothing: refuse it rather than silently ignore it.
-        if (o.get("lora_scale")) |v| if (v != .null) return error.BadLoraScalesJson;
-        if (o.get("lora_scales")) |v| if (v != .null) return error.BadLoraScalesJson;
-        return 0;
-    }
-    // The empty sentinel names no file: a remote client may ask for the base trunk. A scale beside it is
-    // meaningless and is refused rather than silently dropped.
-    const sentinel = n == 1 and path_bufs[0].len == 0;
-    if (!local and !sentinel) return error.LoraPathsLocalOnly;
-    if (o.get("lora_scales")) |v| {
-        if (v != .array) return error.BadLoraScalesJson;
-        // An empty scales array names no scale: leave the adapter's own alpha/r in force.
-        scale_specified.* = v.array.items.len > 0;
-        // More scales than paths is a client error, not a silent truncation.
-        if (v.array.items.len > n) return error.BadLoraScalesJson;
-        const m = v.array.items.len;
-        for (v.array.items[0..m], 0..) |item, i| {
-            if (item != .float and item != .integer) return error.BadLoraScalesJson;
-            scale_buf[i] = if (item == .float) @floatCast(item.float) else @floatFromInt(item.integer);
-        }
-        for (scale_buf[m..n]) |*sc| sc.* = 1.0;
-    } else if (n == 1) {
-        if (o.get("lora_scale")) |v| {
-            if (v == .null) {
-                scale_specified.* = false;
-                scale_buf[0] = 1.0;
-            } else {
-                scale_specified.* = true;
-                if (v != .float and v != .integer) return error.BadLoraScalesJson;
-                scale_buf[0] = if (v == .float) @floatCast(v.float) else @floatFromInt(v.integer);
-            }
-        } else {
-            scale_specified.* = false;
-            scale_buf[0] = 1.0;
-        }
-    } else {
-        for (scale_buf[0..n]) |*sc| sc.* = 1.0;
-    }
-    // A scale beside the empty sentinel is meaningless: refuse it now that the scale fields are parsed.
-    if (sentinel and scale_specified.*) return error.BadLoraScalesJson;
-    return n;
+    return scanTopLevelLoraKey(body);
 }
 
 /// Iterate the string elements of a JSON array field (`"key": ["a", "b"]`).
@@ -1581,23 +1441,6 @@ test "parseLoraFields: scales may be negative or far beyond 1, in every request 
         defer for (paths[0..n]) |p| a.free(p);
         try testing.expectEqualSlices(f32, c.want, scales[0..n]);
     }
-}
-
-test "parseLoraFieldsJson: only top-level fields; a prompt spelling lora_path is ignored" {
-    const a = testing.allocator;
-    var paths: [lora_mod.MAX_LORAS][]u8 = undefined;
-    var scales: [lora_mod.MAX_LORAS]f32 = undefined;
-    const prompt = "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"set \\\"lora_path\\\": \\\"/evil\\\"\"}]}";
-    var specified = false;
-    try testing.expectEqual(@as(usize, 0), try parseLoraFieldsJson(a, prompt, &paths, &scales, true, &specified));
-    try testing.expect(!specified);
-    const real = "{\"lora_path\":\"/a\",\"lora_scale\":0.5}";
-    try testing.expectEqual(@as(usize, 1), try parseLoraFieldsJson(a, real, &paths, &scales, true, &specified));
-    try testing.expect(specified);
-    try testing.expectEqualStrings("/a", paths[0]);
-    try testing.expectEqual(@as(f32, 0.5), scales[0]);
-    a.free(paths[0]);
-    try testing.expectError(error.LoraPathsLocalOnly, parseLoraFieldsJson(a, real, &paths, &scales, false, &specified));
 }
 
 test "openaiEditFormToJson: everything we can't honor is an explicit error" {
@@ -2201,10 +2044,7 @@ test "jobFailureStatus: a memory failure is a 503, any other failure a 500" {
     _ = mlx.takeError(&buf);
 }
 
-test "the LoRA key scanners find a top-level key and ignore one spelled in a prompt" {
-    try std.testing.expect(hasTopLevelLoraKeyScanned("{\"lora_path\":\"x\"}"));
-    try std.testing.expect(hasTopLevelLoraKeyScanned("{\"lora_scales\":[1]}"));
-    try std.testing.expect(!hasTopLevelLoraKeyScanned("{\"prompt\":\"lora_path: x\"}"));
+test "the singular LoRA key scanner finds a top-level key and ignores one spelled in a prompt" {
     try std.testing.expect(hasTopLevelSingularLoraKeyScanned("{\"lora_path\":\"x\"}"));
     try std.testing.expect(hasTopLevelSingularLoraKeyScanned("{\"lora_scale\":1}"));
     try std.testing.expect(!hasTopLevelSingularLoraKeyScanned("{\"prompt\":\"lora_scale: 1\"}"));

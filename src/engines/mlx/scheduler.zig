@@ -1115,11 +1115,8 @@ pub fn loadErrorName(self: *Scheduler, alloc: std.mem.Allocator, id_or_empty: []
     return self.registry.loadErrorNameDupe(alloc, id_or_empty);
 }
 
-/// How many times a decision prefill waits (50 ms each) for a memory hold to clear.
-const DECISION_HOLD_RETRIES: usize = 40;
-
-fn decisionSlot(self: *Scheduler, ids: []const u32, cfg: *const model_mod.ModelConfig, lm: *model_registry_mod.LoadedModel, adapter_id: u64, adapter_base_epoch: ?u64) !*Slot {
-    const params: SubmitParams = .{ .prompt_ids = ids, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 0, .model = lm, .adapter_id = adapter_id, .adapter_base_epoch = adapter_base_epoch };
+fn decisionSlot(self: *Scheduler, ids: []const u32, cfg: *const model_mod.ModelConfig, lm: *model_registry_mod.LoadedModel, adapter_id: u64) !*Slot {
+    const params: SubmitParams = .{ .prompt_ids = ids, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 0, .model = lm, .adapter_id = adapter_id };
     const slot = try Slot.init(self.allocator, self.io, cfg, params, self.kv_quant_config);
     slot.capture_hidden = true;
     const pending = @import("admission/pending.zig");
@@ -1148,7 +1145,7 @@ fn decisionBatchEnd(prompts: []const @import("../../host/engines/mlx.zig").Decis
     if (can_group and first.ids.len <= max_tail) {
         while (end < prompts.len and end - at < max_rows) {
             const p = prompts[end];
-            if (p.adapter_id != first.adapter_id or p.adapter_base_epoch != first.adapter_base_epoch or p.ids.len > max_tail) break;
+            if (p.adapter_id != first.adapter_id or p.ids.len > max_tail) break;
             const add = p.ids.len;
             if (tokens > 0 and tokens + add > budget) break;
             tokens += add;
@@ -1182,20 +1179,8 @@ pub fn runDecisionPrefills(self: *Scheduler, prompts: []const @import("../../hos
             continue;
         }
         for (batch) |p| {
-            // A memory hold is transient: wait for the tick that frees it, bounded, instead of failing the request.
-            var slot: *Slot = undefined;
-            var attempt: usize = 0;
-            while (true) : (attempt += 1) {
-                slot = decisionSlot(self, p.ids, cfg, lm, p.adapter_id, p.adapter_base_epoch) catch |e| switch (e) {
-                    error.PrefillHeldForMemory => {
-                        if (attempt >= DECISION_HOLD_RETRIES) return e;
-                        try self.io.sleep(.fromMilliseconds(50), .awake);
-                        continue;
-                    },
-                    else => return e,
-                };
-                break;
-            }
+            // A memory hold is reported to the host as a retryable 503; never sleep on the inference thread.
+            const slot = decisionSlot(self, p.ids, cfg, lm, p.adapter_id) catch |e| return e;
             defer slot.deinit();
             defer @import("finish.zig").releasePluginSlot(slot);
             defer @import("admission/pending.zig").releasePromise(self, slot);
@@ -1252,7 +1237,7 @@ fn runDecisionPrefillBatch(self: *Scheduler, batch: []const @import("../../host/
         self.allocator.free(slots);
     }
     for (batch, 0..) |p, k| {
-        slots[k] = try decisionSlot(self, p.ids, cfg, lm, p.adapter_id, p.adapter_base_epoch);
+        slots[k] = try decisionSlot(self, p.ids, cfg, lm, p.adapter_id);
         made = k + 1;
     }
     // The group forward runs before each slot's `runPrefill`, so wire the decision captures here: the joint

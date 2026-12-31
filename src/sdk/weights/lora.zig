@@ -53,6 +53,7 @@ const os_mutex = @import("../util/os_mutex.zig");
 const env = @import("../../env.zig");
 const rht = @import("../quant/hadamard/rht.zig");
 const row_split = @import("../blocks/dit/row_split.zig");
+const package_manifest = @import("package_manifest.zig");
 
 /// Non-owning adapter reference installed on a linear layer. `at`/`bt` are
 /// pre-transposed so the hot path is two plain matmuls: bf16 for the image
@@ -2256,11 +2257,14 @@ fn launchIdentity(path: []const u8, scale: ?f32, manifest_hash: u64, impact: Cac
 
 pub const launch_shared = @import("../util/shared.zig").Shared(LaunchState, "lora_launch", .{}, @This());
 
+fn nonZeroHash(d: u64) u64 {
+    return if (d == 0) 1 else d;
+}
+
 pub fn manifestHashBytes(bytes: []const u8) u64 {
     var h = std.hash.Wyhash.init(0x6164_6170_7465_726d);
     h.update(bytes);
-    const d = h.final();
-    return if (d == 0) 1 else d;
+    return nonZeroHash(h.final());
 }
 
 fn adapterFingerprint(path: []const u8, manifest_hash: u64) AdapterFingerprint {
@@ -2272,6 +2276,16 @@ fn adapterFingerprint(path: []const u8, manifest_hash: u64) AdapterFingerprint {
 /// The file/manifest fingerprint of a resolved lora adapter, for launch-adapter reuse checks.
 pub fn currentAdapterFingerprint(path: []const u8, manifest_hash: u64) AdapterFingerprint {
     return adapterFingerprint(path, manifest_hash);
+}
+
+/// Package-aware fingerprint: raw file identity plus the functional part hash for package adapters.
+pub fn packageAwareFingerprint(path: []const u8, manifest_hash: u64) error{ OutOfMemory, BadAdapterManifest }!AdapterFingerprint {
+    var fp = currentAdapterFingerprint(path, manifest_hash);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const a = std.heap.c_allocator;
+    const ph = try packageHashForWeights(io, a, path);
+    if (ph) |h| fp.manifest_file_hash = h;
+    return fp;
 }
 
 /// Hash of the physical adapter container (the directory holding the resolved weights), so a bare-name
@@ -2295,7 +2309,7 @@ pub fn setLaunch(model_dir: []const u8, single: ?LaunchSingle, modules: []const 
     if (single) |s| {
         var marked = s;
         marked.cache_impact = adapterCacheImpact(s.path);
-        if (marked.fingerprint.digest == 0 and marked.fingerprint.mtime == 0) marked.fingerprint = adapterFingerprint(s.path, s.manifest_hash);
+        if (marked.fingerprint.digest == 0 and marked.fingerprint.mtime == 0) marked.fingerprint = packageAwareFingerprint(s.path, s.manifest_hash) catch adapterFingerprint(s.path, s.manifest_hash);
         if (marked.reload_key == 0) marked.reload_key = adapterReloadKey(s.path);
         st.single = marked;
         st.single_identity = launchIdentity(s.path, s.scale, s.manifest_hash, marked.cache_impact);
@@ -2303,7 +2317,7 @@ pub fn setLaunch(model_dir: []const u8, single: ?LaunchSingle, modules: []const 
     @memcpy(st.modules[0..st.module_count], modules[0..st.module_count]);
     for (st.modules[0..st.module_count]) |*m| {
         m.cache_impact = adapterCacheImpact(m.path);
-        if (m.fingerprint.digest == 0 and m.fingerprint.mtime == 0) m.fingerprint = adapterFingerprint(m.path, m.manifest_hash);
+        if (m.fingerprint.digest == 0 and m.fingerprint.mtime == 0) m.fingerprint = packageAwareFingerprint(m.path, m.manifest_hash) catch adapterFingerprint(m.path, m.manifest_hash);
         if (m.reload_key == 0) m.reload_key = adapterReloadKey(m.path);
         m.identity = launchIdentity(m.path, m.scale, m.manifest_hash, m.cache_impact);
     }
@@ -2326,7 +2340,7 @@ pub fn propsFor(model_dir: []const u8) []const AdapterMeta {
 }
 
 /// Same dir, by bytes or by resolved path (a load's `model_dir` is the registry's absolute path; the
-/// launch's `--model` is whatever the user typed). Runs at load/list frequency only.
+/// launch's `--model` is whatever the user typed). Runs per request through `launchFor` and at load/list.
 pub fn dirMatches(stored: []const u8, asked: []const u8) bool {
     if (std.mem.eql(u8, stored, asked)) return true;
     var sb: [std.fs.max_path_bytes]u8 = undefined;
@@ -2441,12 +2455,80 @@ pub fn hashAdapter(h: *std.hash.Wyhash, path: []const u8, scale: ?f32) bool {
 pub const AdapterFingerprint = struct {
     digest: u64 = 0,
     mtime: i128 = 0,
+    ctime: i128 = 0,
+    size: u64 = 0,
     manifest_hash: u64 = 0,
+    /// Manifest identity: raw file hash for legacy adapters, functional part hash for packages.
+    manifest_file_hash: u64 = 0,
 
     pub fn eql(a: AdapterFingerprint, b: AdapterFingerprint) bool {
-        return a.digest == b.digest and a.mtime == b.mtime and a.manifest_hash == b.manifest_hash;
+        return a.digest == b.digest and a.mtime == b.mtime and a.ctime == b.ctime and a.size == b.size and a.manifest_hash == b.manifest_hash and a.manifest_file_hash == b.manifest_file_hash;
     }
 };
+
+fn looksLikePackageBytes(bytes: []const u8) bool {
+    return std.mem.indexOf(u8, bytes, "\"adapter-package\"") != null or std.mem.indexOf(u8, bytes, "\"mlx-serve-adapter\"") != null;
+}
+
+fn sameRealPath(io: std.Io, p1: []const u8, p2: []const u8) bool {
+    if (std.mem.eql(u8, p1, p2)) return true;
+    var b1: [std.fs.max_path_bytes]u8 = undefined;
+    var b2: [std.fs.max_path_bytes]u8 = undefined;
+    const n1 = std.Io.Dir.cwd().realPathFile(io, p1, &b1) catch return false;
+    const n2 = std.Io.Dir.cwd().realPathFile(io, p2, &b2) catch return false;
+    return std.mem.eql(u8, b1[0..n1], b2[0..n2]);
+}
+
+fn manifestOwnsWeights(io: std.Io, a: std.mem.Allocator, manifest_dir: []const u8, bytes: []const u8, weights_path: []const u8) error{OutOfMemory}!?bool {
+    if (!looksLikePackageBytes(bytes)) return null;
+    var pkg = package_manifest.parse(a, io, manifest_dir, bytes) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer pkg.deinit(a);
+    if (pkg.lora) |lp| return sameRealPath(io, lp.weights, weights_path);
+    return false;
+}
+
+const ManifestEntry = union(enum) { missing, invalid, file: std.Io.File.Stat };
+
+fn manifestEntry(io: std.Io, dir: []const u8, mpath: []const u8) ManifestEntry {
+    const lst = std.Io.Dir.cwd().statFile(io, mpath, .{ .follow_symlinks = false }) catch return .missing;
+    if (lst.kind == .sym_link) {
+        var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const n = std.Io.Dir.cwd().realPathFile(io, mpath, &real_buf) catch return .invalid;
+        const real = real_buf[0..n];
+        if (!package_manifest.contained(dir, real)) return .invalid;
+        const st = std.Io.Dir.cwd().statFile(io, real, .{}) catch return .invalid;
+        if (st.kind != .file) return .invalid;
+        return .{ .file = st };
+    }
+    if (lst.kind != .file) return .invalid;
+    return .{ .file = lst };
+}
+
+fn manifestFileHash(io: std.Io, a: std.mem.Allocator, weights_path: []const u8) u64 {
+    var dir = std.fs.path.dirname(weights_path) orelse return 0;
+    while (true) {
+        const mpath = std.fs.path.join(a, &.{ dir, "manifest.json" }) catch return 0;
+        defer a.free(mpath);
+        switch (manifestEntry(io, dir, mpath)) {
+            .missing => {
+                dir = std.fs.path.dirname(dir) orelse return 0;
+                continue;
+            },
+            .invalid => return 0,
+            .file => {},
+        }
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, mpath, a, .limited(1 << 20)) catch return 0;
+        defer a.free(bytes);
+        if (looksLikePackageBytes(bytes)) {
+            const owns = manifestOwnsWeights(io, a, dir, bytes, weights_path) catch return 0;
+            if (owns != true) return 0;
+        }
+        return manifestHashBytes(bytes);
+    }
+}
 
 fn hashAdapterInfo(h: *std.hash.Wyhash, path: []const u8, scale: ?f32, manifest_hash: u64, fp: ?*AdapterFingerprint, kv_neutral: bool, eff_out: ?*f32) bool {
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -2466,7 +2548,7 @@ fn hashAdapterInfo(h: *std.hash.Wyhash, path: []const u8, scale: ?f32, manifest_
     };
     const effective_scale = scale orelse peeked.scale;
     if (eff_out) |o| o.* = effective_scale;
-    if (fp) |f| f.* = .{ .digest = peeked.digest, .mtime = st.mtime.nanoseconds, .manifest_hash = manifest_hash };
+    if (fp) |f| f.* = .{ .digest = peeked.digest, .mtime = st.mtime.nanoseconds, .ctime = st.ctime.nanoseconds, .size = st.size, .manifest_hash = manifest_hash, .manifest_file_hash = manifestFileHash(io, a, weights) };
     // Identity hashes the effective scale only for KV-affecting lora adapters; a KV-neutral adapter's
     // identity is its weights/manifest hash (its cache namespace stays base); the registry id/loaded set
     // still folds the effective scale so a different head delta is loaded for a different override.
@@ -2475,6 +2557,8 @@ fn hashAdapterInfo(h: *std.hash.Wyhash, path: []const u8, scale: ?f32, manifest_
     h.update(&std.mem.toBytes(manifest_hash));
     h.update(&std.mem.toBytes(peeked.digest));
     h.update(&std.mem.toBytes(st.mtime.nanoseconds));
+    h.update(&std.mem.toBytes(st.ctime.nanoseconds));
+    h.update(&std.mem.toBytes(st.size));
     return true;
 }
 
@@ -2484,6 +2568,153 @@ pub fn hashAdapterWithManifest(h: *std.hash.Wyhash, path: []const u8, scale: ?f3
 
 pub fn hashAdapterWithImpact(h: *std.hash.Wyhash, path: []const u8, scale: ?f32, manifest_hash: u64, impact: CacheImpact) bool {
     return hashAdapterInfo(h, path, scale, manifest_hash, null, impact == .none, null);
+}
+
+/// Functional hash over every part present in a package: mixed packages change identity when any part changes.
+pub fn packageFunctionalHash(a: std.mem.Allocator, io: std.Io, pkg: *const package_manifest.Package) error{ OutOfMemory, BadAdapterManifest }!u64 {
+    var h = std.hash.Wyhash.init(0x7061676b);
+    if (pkg.lora) |lp| {
+        h.update("lora");
+        h.update(lp.dir);
+        h.update(@tagName(lp.form));
+        if (lp.scale) |sc| h.update(&std.mem.toBytes(sc)) else h.update("nos");
+        const pc = peekAdapterConfig(io, a, lp.weights) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.BadAdapterManifest,
+        };
+        h.update(&std.mem.toBytes(pc.digest));
+        const st = std.Io.Dir.cwd().statFile(io, lp.weights, .{}) catch return error.BadAdapterManifest;
+        h.update(&std.mem.toBytes(st.size));
+        h.update(&std.mem.toBytes(st.mtime.nanoseconds));
+        h.update(&std.mem.toBytes(st.ctime.nanoseconds));
+        h.update(std.fs.path.basename(lp.weights));
+    }
+    if (pkg.ablation) |ap| {
+        h.update("abl");
+        h.update(ap.dir);
+        h.update(&std.mem.toBytes(ap.strength));
+        h.update(&std.mem.toBytes(ap.max_strength));
+        const p = std.fs.path.join(a, &.{ ap.dir, "direction.safetensors" }) catch return error.OutOfMemory;
+        defer a.free(p);
+        const st = std.Io.Dir.cwd().statFile(io, p, .{}) catch return error.BadAdapterManifest;
+        h.update(&std.mem.toBytes(st.size));
+        h.update(&std.mem.toBytes(st.mtime.nanoseconds));
+        h.update(&std.mem.toBytes(st.ctime.nanoseconds));
+        const sample = weightsSampleHash(io, p, st.size) catch return error.BadAdapterManifest;
+        h.update(&std.mem.toBytes(sample));
+    }
+    if (pkg.decision_head) |hp| {
+        h.update("head");
+        h.update(hp.dir);
+        h.update(@tagName(hp.prompt));
+        h.update(&std.mem.toBytes(hp.max_length));
+        h.update(&std.mem.toBytes(hp.batch_window_us));
+        h.update(@tagName(hp.format));
+        const cfg_path = std.fs.path.join(a, &.{ hp.dir, "joint_head_config.json" }) catch return error.OutOfMemory;
+        defer a.free(cfg_path);
+        const cfg_st = std.Io.Dir.cwd().statFile(io, cfg_path, .{}) catch return error.BadAdapterManifest;
+        h.update(&std.mem.toBytes(cfg_st.size));
+        h.update(&std.mem.toBytes(cfg_st.mtime.nanoseconds));
+        h.update(&std.mem.toBytes(cfg_st.ctime.nanoseconds));
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, cfg_path, a, .limited(1 << 20)) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.BadAdapterManifest,
+        };
+        defer a.free(bytes);
+        var d: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &d, .{});
+        h.update(&d);
+        const w_path = std.fs.path.join(a, &.{ hp.dir, "joint_head.safetensors" }) catch return error.OutOfMemory;
+        defer a.free(w_path);
+        const w_st = std.Io.Dir.cwd().statFile(io, w_path, .{}) catch return error.BadAdapterManifest;
+        h.update(&std.mem.toBytes(w_st.size));
+        h.update(&std.mem.toBytes(w_st.mtime.nanoseconds));
+        h.update(&std.mem.toBytes(w_st.ctime.nanoseconds));
+        const w_sample = weightsSampleHash(io, w_path, w_st.size) catch return error.BadAdapterManifest;
+        h.update(&std.mem.toBytes(w_sample));
+    }
+    return nonZeroHash(h.final());
+}
+
+const ManifestStamp = struct { size: u64 = 0, mtime: i128 = 0, ctime: i128 = 0, present: bool = false };
+
+fn manifestStampForWeights(io: std.Io, a: std.mem.Allocator, path: []const u8) error{OutOfMemory}!ManifestStamp {
+    const weights = resolveAdapterWeights(io, a, path) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{},
+    };
+    defer a.free(weights);
+    var dir = std.fs.path.dirname(weights) orelse return .{};
+    while (true) {
+        const mpath = std.fs.path.join(a, &.{ dir, "manifest.json" }) catch return error.OutOfMemory;
+        defer a.free(mpath);
+        const st = switch (manifestEntry(io, dir, mpath)) {
+            .missing => {
+                dir = std.fs.path.dirname(dir) orelse return .{};
+                continue;
+            },
+            .invalid => return .{},
+            .file => |file_st| file_st,
+        };
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, mpath, a, .limited(package_manifest.max_file_bytes)) catch return .{};
+        defer a.free(bytes);
+        if (looksLikePackageBytes(bytes)) {
+            const owns = manifestOwnsWeights(io, a, dir, bytes, weights) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+            if (owns != true) return .{};
+        }
+        return .{ .size = st.size, .mtime = st.mtime.nanoseconds, .ctime = st.ctime.nanoseconds, .present = true };
+    }
+    return .{};
+}
+
+/// Functional hash of the package containing `path`, or null when it is a legacy/raw manifest.
+fn packageHashForWeights(io: std.Io, a: std.mem.Allocator, path: []const u8) error{ OutOfMemory, BadAdapterManifest }!?u64 {
+    const weights = resolveAdapterWeights(io, a, path) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer a.free(weights);
+    var dir = std.fs.path.dirname(weights) orelse return null;
+    while (true) {
+        const mpath = std.fs.path.join(a, &.{ dir, "manifest.json" }) catch return error.OutOfMemory;
+        defer a.free(mpath);
+        switch (manifestEntry(io, dir, mpath)) {
+            .missing => {
+                dir = std.fs.path.dirname(dir) orelse return null;
+                continue;
+            },
+            .invalid => return error.BadAdapterManifest,
+            .file => {},
+        }
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, mpath, a, .limited(package_manifest.max_file_bytes)) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.BadAdapterManifest,
+        };
+        defer a.free(bytes);
+        const looks_package = looksLikePackageBytes(bytes);
+        var pkg = package_manifest.parse(a, io, dir, bytes) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => if (looks_package) return error.BadAdapterManifest else return null,
+        };
+        if (pkg.lora) |lp| {
+            if (!sameRealPath(io, lp.weights, weights)) {
+                pkg.deinit(a);
+                return null;
+            }
+        } else {
+            pkg.deinit(a);
+            return null;
+        }
+        const fh = packageFunctionalHash(a, io, &pkg) catch |e| {
+            pkg.deinit(a);
+            return e;
+        };
+        pkg.deinit(a);
+        return fh;
+    }
+    return null;
 }
 
 /// Internal request sentinel for an explicit base (`adapters: []`): base trunk and base head, never the launch lm_head default.
@@ -2498,10 +2729,16 @@ pub const RuntimeAdapter = struct {
     id: u64 = 0,
     identity: u64 = 0,
     path: []u8 = &.{},
-    /// Logical reference (bare name or absolute path as written) used by reload detection.
-    reference: []u8 = &.{},
+    /// Logical references (bare name or absolute path as written) used by reload detection.
+    references: std.ArrayList([]u8) = .empty,
     fingerprint: AdapterFingerprint = .{},
     manifest_hash: u64 = 0,
+    /// Cached file stamps checked before recomputing the package-aware fingerprint.
+    weights_size: u64 = 0,
+    manifest_size: u64 = 0,
+    manifest_mtime: i128 = 0,
+    manifest_ctime: i128 = 0,
+    manifest_present: bool = false,
     reload_key: u64 = 0,
     scale: ?f32 = null,
     last_use: u64 = 0,
@@ -2543,6 +2780,7 @@ fn pickEvictionSlot(entries: []const RuntimeAdapter, clock: u64) ?usize {
 }
 
 pub const MAX_RUNTIME_ADAPTERS: usize = 128;
+const max_runtime_references: usize = 8;
 
 const RuntimeState = struct {
     count: usize = 0,
@@ -2581,6 +2819,21 @@ pub fn registerRuntimeAdapter(path: []const u8, scale: ?f32, manifest_hash: u64,
     var fingerprint: AdapterFingerprint = .{};
     var effective_scale: f32 = 1.0;
     if (!hashAdapterInfo(&h, path, scale, manifest_hash, &fingerprint, impact == .none, &effective_scale)) return error.AdapterIdentityUnavailable;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const ca = std.heap.c_allocator;
+    const ph = packageHashForWeights(io, ca, path) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.BadAdapterManifest => return error.AdapterIdentityUnavailable,
+    };
+    if (ph) |ph_hash| fingerprint.manifest_file_hash = ph_hash;
+    var weights_size: u64 = 0;
+    if (resolveAdapterWeights(io, ca, path)) |w| {
+        defer ca.free(w);
+        if (std.Io.Dir.cwd().statFile(io, w, .{})) |st| weights_size = st.size else |_| {}
+    } else |_| {}
+    const manifest_stamp = manifestStampForWeights(io, ca, path) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+    };
     const reload_key = adapterReloadKey(path);
     const identity = h.final();
     var ih = std.hash.Wyhash.init(0x7275_6e74_696d_6521);
@@ -2596,43 +2849,87 @@ pub fn registerRuntimeAdapter(path: []const u8, scale: ?f32, manifest_hash: u64,
     defer runtimeUnlock(st);
     st.clock +%= 1;
     const now = st.clock;
+    var duplicate = false;
     for (st.entries[0..st.count]) |*e| if (e.id == id) {
+        var already = false;
+        for (e.references.items) |r| if (std.mem.eql(u8, r, reference)) {
+            already = true;
+            break;
+        };
+        if (!already) {
+            const new_ref = std.heap.c_allocator.dupe(u8, reference) catch return error.OutOfMemory;
+            if (e.references.items.len >= max_runtime_references) {
+                const len = e.references.items.len;
+                std.heap.c_allocator.free(e.references.items[0]);
+                std.mem.copyForwards([]u8, e.references.items[0 .. len - 1], e.references.items[1..len]);
+                e.references.items[len - 1] = new_ref;
+            } else {
+                e.references.append(std.heap.c_allocator, new_ref) catch {
+                    std.heap.c_allocator.free(new_ref);
+                    return error.OutOfMemory;
+                };
+            }
+        }
         e.last_use = now;
         e.registered += 1;
-        return id;
+        e.fingerprint = fingerprint;
+        e.manifest_hash = manifest_hash;
+        e.weights_size = weights_size;
+        e.manifest_size = manifest_stamp.size;
+        e.manifest_mtime = manifest_stamp.mtime;
+        e.manifest_ctime = manifest_stamp.ctime;
+        e.manifest_present = manifest_stamp.present;
+        e.scale = scale;
+        e.reload_key = reload_key;
+        e.cache_impact = impact;
+        duplicate = true;
+        break;
     };
-    var slot: usize = st.count;
-    var evicting = false;
-    if (st.count >= MAX_RUNTIME_ADAPTERS) {
-        slot = pickEvictionSlot(st.entries[0..st.count], st.clock) orelse return error.TooManyAdapters;
-        evicting = true;
+    if (!duplicate) {
+        var slot: usize = st.count;
+        var evicting = false;
+        if (st.count >= MAX_RUNTIME_ADAPTERS) {
+            slot = pickEvictionSlot(st.entries[0..st.count], st.clock) orelse return error.TooManyAdapters;
+            evicting = true;
+        }
+        // Dupe before counting or freeing the victim: an OOM must leave the registry intact, never a counted empty slot.
+        const path_copy = std.heap.c_allocator.dupe(u8, path) catch return error.OutOfMemory;
+        const reference_copy = std.heap.c_allocator.dupe(u8, reference) catch {
+            std.heap.c_allocator.free(path_copy);
+            return error.OutOfMemory;
+        };
+        var refs: std.ArrayList([]u8) = .empty;
+        refs.append(std.heap.c_allocator, reference_copy) catch {
+            std.heap.c_allocator.free(path_copy);
+            std.heap.c_allocator.free(reference_copy);
+            return error.OutOfMemory;
+        };
+        if (!evicting) st.count += 1;
+        if (evicting) {
+            std.heap.c_allocator.free(st.entries[slot].path);
+            for (st.entries[slot].references.items) |r| std.heap.c_allocator.free(r);
+            st.entries[slot].references.deinit(std.heap.c_allocator);
+            evictAdapterEpoch(st.entries[slot].id);
+        }
+        st.entries[slot] = .{ .id = id, .identity = identity, .path = path_copy, .references = refs, .fingerprint = fingerprint, .manifest_hash = manifest_hash, .weights_size = weights_size, .manifest_size = manifest_stamp.size, .manifest_mtime = manifest_stamp.mtime, .manifest_ctime = manifest_stamp.ctime, .manifest_present = manifest_stamp.present, .reload_key = reload_key, .scale = scale, .last_use = now, .registered = 1, .cache_impact = impact };
     }
-    // Dupe before counting or freeing the victim: an OOM must leave the registry intact, never a counted empty slot.
-    const path_copy = std.heap.c_allocator.dupe(u8, path) catch return error.OutOfMemory;
-    const reference_copy = std.heap.c_allocator.dupe(u8, reference) catch {
-        std.heap.c_allocator.free(path_copy);
-        return error.OutOfMemory;
-    };
-    if (!evicting) st.count += 1;
-    if (evicting) {
-        std.heap.c_allocator.free(st.entries[slot].path);
-        std.heap.c_allocator.free(st.entries[slot].reference);
-        evictAdapterEpoch(st.entries[slot].id);
-    }
-    st.entries[slot] = .{ .id = id, .identity = identity, .path = path_copy, .reference = reference_copy, .fingerprint = fingerprint, .manifest_hash = manifest_hash, .reload_key = reload_key, .scale = scale, .last_use = now, .registered = 1, .cache_impact = impact };
-    // A changed manifest/weights on the same physical adapter (or the same logical reference resolving
-    // elsewhere) is a reload: the old identities' shared-namespace entries must not survive. A scale-only
-    // change keeps its fingerprint and does not bump. One edit bumps/logs the base epoch at most once.
+    // A changed manifest/weights/scale on the same physical adapter (or the same logical reference resolving
+    // elsewhere) is a reload: the old identities' shared-namespace entries must not survive. One edit bumps/logs
+    // the base epoch at most once (only for shared-written or reuse-stale identities).
     var reload_ids: [MAX_RUNTIME_ADAPTERS + 64]u64 = undefined;
     var reload_n: usize = 0;
     for (st.entries[0..st.count]) |e| {
         if (e.id == id) continue;
-        const same_ref = e.reference.len > 0 and std.mem.eql(u8, e.reference, reference);
+        var same_ref = false;
+        for (e.references.items) |r| if (r.len > 0 and std.mem.eql(u8, r, reference)) {
+            same_ref = true;
+            break;
+        };
         const same_key = reload_key != 0 and e.reload_key == reload_key;
         const same_path = std.mem.eql(u8, e.path, path);
         const same_target = same_key or same_path;
         if (!same_ref and !same_target) continue;
-        if (!same_target or !e.fingerprint.eql(fingerprint) or e.manifest_hash != manifest_hash) {
+        if (!same_target or !e.fingerprint.eql(fingerprint) or e.manifest_hash != manifest_hash or !std.meta.eql(e.scale, scale)) {
             reload_ids[reload_n] = e.id;
             reload_n += 1;
         }
@@ -2642,7 +2939,7 @@ pub fn registerRuntimeAdapter(path: []const u8, scale: ?f32, manifest_hash: u64,
         if (launch_st.single_identity != 0 and launch_st.single_identity != id) {
             const same_target = (reload_key != 0 and s.reload_key == reload_key) or std.mem.eql(u8, s.path, path);
             const same_ref = s.reference.len > 0 and std.mem.eql(u8, s.reference, reference);
-            if ((same_target and (!s.fingerprint.eql(fingerprint) or s.manifest_hash != manifest_hash)) or (same_ref and !same_target)) {
+            if ((same_target and (!s.fingerprint.eql(fingerprint) or s.manifest_hash != manifest_hash or !std.meta.eql(s.scale, scale))) or (same_ref and !same_target)) {
                 reload_ids[reload_n] = launch_st.single_identity;
                 reload_n += 1;
             }
@@ -2652,7 +2949,7 @@ pub fn registerRuntimeAdapter(path: []const u8, scale: ?f32, manifest_hash: u64,
         if (m.id != 0 and m.id != id) {
             const same_target = (reload_key != 0 and m.reload_key == reload_key) or std.mem.eql(u8, m.path, path);
             const same_ref = m.reference.len > 0 and std.mem.eql(u8, m.reference, reference);
-            if ((same_target and (!m.fingerprint.eql(fingerprint) or m.manifest_hash != manifest_hash)) or (same_ref and !same_target)) {
+            if ((same_target and (!m.fingerprint.eql(fingerprint) or m.manifest_hash != manifest_hash or !std.meta.eql(m.scale, scale))) or (same_ref and !same_target)) {
                 reload_ids[reload_n] = m.id;
                 reload_n += 1;
             }
@@ -2856,7 +3153,22 @@ const EpochState = struct {
     overflow_flag_count: usize = 0,
     overflow_reuse_stale: bool = false,
     overflow_shared_written: bool = false,
+    /// The overflow identity the global fallback flags belong to; another id cannot consume them.
+    overflow_global_id: u64 = 0,
 };
+
+fn bumpBaseLocked(st: *EpochState) void {
+    for (st.entries[0..st.count]) |*e| if (e.id == 0) {
+        e.epoch += 1;
+        return;
+    };
+    if (st.count < st.entries.len) {
+        st.entries[st.count] = .{ .id = 0, .epoch = 1 };
+        st.count += 1;
+        return;
+    }
+    st.overflow += 1;
+}
 
 /// Adapter cache epochs and their shared-write/reuse marks: read by host, engine slots and the plugin's fold.
 pub const epoch_shared = @import("../util/shared.zig").Shared(EpochState, "lora_epochs", .{}, @This());
@@ -2928,7 +3240,15 @@ pub fn noteReuseStaleRequest(id: u64) void {
         f.reuse_stale = true;
         return;
     }
-    st.overflow_reuse_stale = true;
+    if (st.overflow_global_id == 0 or st.overflow_global_id == id) {
+        st.overflow_global_id = id;
+        st.overflow_reuse_stale = true;
+    } else {
+        bumpBaseLocked(st);
+        st.overflow_global_id = id;
+        st.overflow_reuse_stale = true;
+        st.overflow_shared_written = false;
+    }
 }
 
 /// A request with this adapter id wrote under the shared (base) namespace: a later eviction/reload/fold of that
@@ -2950,7 +3270,15 @@ pub fn noteSharedKvRequest(id: u64) void {
         f.shared_written = true;
         return;
     }
-    st.overflow_shared_written = true;
+    if (st.overflow_global_id == 0 or st.overflow_global_id == id) {
+        st.overflow_global_id = id;
+        st.overflow_shared_written = true;
+    } else {
+        bumpBaseLocked(st);
+        st.overflow_global_id = id;
+        st.overflow_reuse_stale = false;
+        st.overflow_shared_written = true;
+    }
 }
 
 const EpochFlags = struct { reuse_stale: bool = false, shared_written: bool = false };
@@ -2968,9 +3296,11 @@ fn takeEpochFlagsLocked(st: *EpochState, id: u64) EpochFlags {
         f.shared_written = false;
         return out;
     }
+    if (st.overflow_global_id != id) return .{};
     const out: EpochFlags = .{ .reuse_stale = st.overflow_reuse_stale, .shared_written = st.overflow_shared_written };
     st.overflow_reuse_stale = false;
     st.overflow_shared_written = false;
+    st.overflow_global_id = 0;
     return out;
 }
 
@@ -3003,14 +3333,14 @@ fn bumpBaseIfWrittenMany(ids: []const u64, reason: []const u8) void {
     if (ids.len == 0) return;
     const st = epoch_shared.get();
     st.lock.lock();
-    var any = false;
+    var flagged_id: u64 = 0;
     for (ids) |id| {
         const flags = takeEpochFlagsLocked(st, id);
-        any = any or flags.reuse_stale or flags.shared_written;
+        if ((flags.reuse_stale or flags.shared_written) and flagged_id == 0) flagged_id = id;
     }
     st.lock.unlock();
-    if (any) {
-        log.info("[cache] adapter {d} {s}: base-namespace epoch bumped (all base K/V rebuilds once)\n", .{ ids[0], reason });
+    if (flagged_id != 0) {
+        log.info("[cache] adapter {d} {s}: base-namespace epoch bumped (all base K/V rebuilds once)\n", .{ flagged_id, reason });
         bumpSharedAdapterEpoch();
     }
 }
@@ -3095,7 +3425,6 @@ pub fn pinRuntimeAdapter(id: u64) bool {
     defer runtimeUnlock(st);
     for (st.entries[0..st.count]) |*e| if (e.id == id) {
         e.pins += 1;
-        e.registered -|= 1;
         return true;
     };
     return false;
@@ -3122,8 +3451,6 @@ pub fn unpinRuntimeAdapter(id: u64) void {
     };
 }
 
-/// The path and scale for a registered request-level adapter id, copied into `buf` so LRU eviction can free
-/// the registry's own copy safely.
 /// True when a runtime adapter id is registered at all (even if its files changed since resolution).
 pub fn runtimeIdExists(id: u64) bool {
     const st = runtime_shared.get();
@@ -3133,6 +3460,8 @@ pub fn runtimeIdExists(id: u64) bool {
     return false;
 }
 
+/// The path and scale for a registered request-level adapter id, copied into `buf` so LRU eviction can free
+/// the registry's own copy safely.
 pub fn runtimeAdapter(id: u64, buf: []u8) ?RuntimeView {
     const st = runtime_shared.get();
     runtimeLock(st);
@@ -3146,10 +3475,36 @@ pub fn runtimeAdapter(id: u64, buf: []u8) ?RuntimeView {
         @memcpy(buf[0..len], e.path);
         const scale = e.scale;
         const fp = e.fingerprint;
+        const cached_weights_size = e.weights_size;
+        const cached_manifest_size = e.manifest_size;
+        const cached_manifest_mtime = e.manifest_mtime;
+        const cached_manifest_ctime = e.manifest_ctime;
+        const cached_manifest_present = e.manifest_present;
         e.last_use = st.clock;
         runtimeUnlock(st);
-        // If the files changed after this id was resolved, fail instead of loading edited bytes under the old id.
-        if (!currentAdapterFingerprint(buf[0..len], fp.manifest_hash).eql(fp)) return null;
+        // Verify cached stamps first; recompute the package-aware fingerprint only when a file changed.
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const ca = std.heap.c_allocator;
+        const weights = resolveAdapterWeights(io, ca, buf[0..len]) catch return null;
+        defer ca.free(weights);
+        const wst = std.Io.Dir.cwd().statFile(io, weights, .{}) catch return null;
+        const mst = manifestStampForWeights(io, ca, weights) catch return null;
+        const unchanged = wst.size == fp.size and wst.size == cached_weights_size and wst.mtime.nanoseconds == fp.mtime and wst.ctime.nanoseconds == fp.ctime and
+            mst.present == cached_manifest_present and mst.size == cached_manifest_size and mst.mtime == cached_manifest_mtime and mst.ctime == cached_manifest_ctime;
+        if (!unchanged) {
+            const cur = packageAwareFingerprint(buf[0..len], fp.manifest_hash) catch return null;
+            if (!cur.eql(fp)) return null;
+            runtimeLock(st);
+            for (st.entries[0..st.count]) |*entry| if (entry.id == id) {
+                entry.weights_size = wst.size;
+                entry.manifest_size = mst.size;
+                entry.manifest_mtime = mst.mtime;
+                entry.manifest_ctime = mst.ctime;
+                entry.manifest_present = mst.present;
+                break;
+            };
+            runtimeUnlock(st);
+        }
         return .{ .path = buf[0..len], .scale = scale };
     };
     runtimeUnlock(st);
@@ -5292,6 +5647,40 @@ test "adapter cache epoch: an eviction bumps the adapter and the shared namespac
 
 
 
+test "runtime registration hold: pin does not consume the request hold" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    const weights = try std.fmt.allocPrint(testing.allocator, "{s}/weights.safetensors", .{dir});
+    defer testing.allocator.free(weights);
+    const plain = [_]TestTensor{.{ .key = "q_proj.lora_A.weight", .vals = &.{ 1, 2 }, .shape = &.{ 1, 2 } }};
+    try writeTestAdapter(testing.allocator, weights, &plain);
+    const m = "{\"kind\":\"lora\",\"defaults\":{\"scale\":1.0}}";
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "manifest.json", .data = m });
+    const fh = manifestHashBytes(m);
+    const id = try registerRuntimeAdapter(dir, 1.0, fh, "omp");
+    const id2 = try registerRuntimeAdapter(dir, 1.0, fh, "omp");
+    defer releaseRuntimeRegistration(id);
+    try testing.expectEqual(id, id2);
+    try testing.expect(pinRuntimeAdapter(id));
+    releaseRuntimeRegistration(id);
+    const st = runtime_shared.get();
+    var registered: u32 = 0;
+    var pins: u32 = 0;
+    {
+        runtimeLock(st);
+        defer runtimeUnlock(st);
+        for (st.entries[0..st.count]) |e| if (e.id == id) {
+            registered = e.registered;
+            pins = e.pins;
+        };
+    }
+    try testing.expectEqual(@as(u32, 1), registered);
+    try testing.expectEqual(@as(u32, 1), pins);
+    unpinRuntimeAdapter(id);
+}
+
 test "runtimeAdapter guard detects a manifest-only edit" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -5522,7 +5911,7 @@ test "loadPeft keeps a per-module .alpha scale; the config scale applies only wi
     try testing.expectApproxEqAbs(@as(f32, 0.5), ad2.file.entries[0].scale, 1e-6);
 }
 
-test "runtime adapter reload: scale-only keeps base epoch; file edit or symlink retarget bumps" {
+test "runtime adapter reload: scale-only bumps base epoch for shared-written identity; file edit or symlink retarget bumps" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -5547,18 +5936,18 @@ test "runtime adapter reload: scale-only keeps base epoch; file edit or symlink 
     const id2 = try registerRuntimeAdapter(wa, 2.0, 0, "omp");
     defer releaseRuntimeRegistration(id2);
     try testing.expect(id2 != id1);
-    try testing.expectEqual(base_epoch, adapterCacheEpoch(0));
+    try testing.expectEqual(base_epoch + 1, adapterCacheEpoch(0));
     noteSharedKvRequest(id2);
     const changed = [_]TestTensor{.{ .key = "q_proj.lora_A.weight", .vals = &.{ 4, 5, 6 }, .shape = &.{ 1, 3 } }};
     try writeTestAdapter(testing.allocator, wa, &changed);
     const id3 = try registerRuntimeAdapter(wa, 2.0, 0, "omp");
     defer releaseRuntimeRegistration(id3);
-    try testing.expectEqual(base_epoch + 1, adapterCacheEpoch(0));
+    try testing.expectEqual(base_epoch + 2, adapterCacheEpoch(0));
     noteSharedKvRequest(id2);
     const id4 = try registerRuntimeAdapter(wb, 2.0, 0, "omp");
     defer releaseRuntimeRegistration(id4);
     try testing.expect(id4 != id2);
-    try testing.expectEqual(base_epoch + 2, adapterCacheEpoch(0));
+    try testing.expectEqual(base_epoch + 3, adapterCacheEpoch(0));
     // Same physical adapter reached as a directory then as its absolute weights file still reloads.
     const dir_c = try std.fs.path.join(testing.allocator, &.{ base, "c" });
     defer testing.allocator.free(dir_c);
@@ -5572,7 +5961,7 @@ test "runtime adapter reload: scale-only keeps base epoch; file edit or symlink 
     try writeTestAdapter(testing.allocator, wc, &changed);
     const idc2 = try registerRuntimeAdapter(wc, null, 0, wc);
     defer releaseRuntimeRegistration(idc2);
-    try testing.expectEqual(base_epoch + 3, adapterCacheEpoch(0));
+    try testing.expectEqual(base_epoch + 4, adapterCacheEpoch(0));
 }
 
 test "adapter identity: omitted and explicit file-derived scale hash the same for weights-only adapters" {
@@ -5594,4 +5983,83 @@ test "adapter identity: omitted and explicit file-derived scale hash the same fo
     const id2 = try registerRuntimeAdapter(weights, 1.0, 0, weights);
     defer releaseRuntimeRegistration(id2);
     try testing.expectEqual(id1, id2);
+}
+
+test "runtime registry: duplicate registration retains earlier references" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    const wa = try std.fmt.allocPrint(testing.allocator, "{s}/a.safetensors", .{dir});
+    defer testing.allocator.free(wa);
+    const wb = try std.fmt.allocPrint(testing.allocator, "{s}/b.safetensors", .{dir});
+    defer testing.allocator.free(wb);
+    const plain = [_]TestTensor{.{ .key = "q_proj.lora_A.weight", .vals = &.{ 1, 2 }, .shape = &.{ 1, 2 } }};
+    const other = [_]TestTensor{.{ .key = "q_proj.lora_A.weight", .vals = &.{ 3, 4 }, .shape = &.{ 1, 2 } }};
+    try writeTestAdapter(testing.allocator, wa, &plain);
+    try writeTestAdapter(testing.allocator, wb, &other);
+    const id1 = try registerRuntimeAdapter(wa, null, 0, "omp");
+    defer releaseRuntimeRegistration(id1);
+    noteSharedKvRequest(id1);
+    const id1b = try registerRuntimeAdapter(wa, null, 0, wa);
+    defer releaseRuntimeRegistration(id1b);
+    try testing.expectEqual(id1, id1b);
+    const before = adapterCacheEpoch(0);
+    const id2 = try registerRuntimeAdapter(wb, null, 0, "omp");
+    defer releaseRuntimeRegistration(id2);
+    try testing.expectEqual(before + 1, adapterCacheEpoch(0));
+}
+
+test "runtime registry: reference overflow rotates oldest references" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    const weights = try std.fmt.allocPrint(testing.allocator, "{s}/weights.safetensors", .{dir});
+    defer testing.allocator.free(weights);
+    const plain = [_]TestTensor{.{ .key = "q_proj.lora_A.weight", .vals = &.{ 1, 2 }, .shape = &.{ 1, 2 } }};
+    try writeTestAdapter(testing.allocator, weights, &plain);
+    const id = try registerRuntimeAdapter(weights, null, 0, "r0");
+    defer releaseRuntimeRegistration(id);
+    var i: usize = 1;
+    while (i <= 9) : (i += 1) {
+        const ref = try std.fmt.allocPrint(testing.allocator, "r{d}", .{i});
+        defer testing.allocator.free(ref);
+        const same = try registerRuntimeAdapter(weights, null, 0, ref);
+        try testing.expectEqual(id, same);
+        releaseRuntimeRegistration(same);
+    }
+    const st = runtime_shared.get();
+    var len: usize = 0;
+    var first: []const u8 = "";
+    var last: []const u8 = "";
+    runtimeLock(st);
+    defer runtimeUnlock(st);
+    for (st.entries[0..st.count]) |e| if (e.id == id) {
+        len = e.references.items.len;
+        if (len > 0) {
+            first = e.references.items[0];
+            last = e.references.items[len - 1];
+        }
+    };
+    try testing.expectEqual(@as(usize, 8), len);
+    try testing.expectEqualStrings("r2", first);
+    try testing.expectEqualStrings("r9", last);
+}
+
+test "adapter identity: malformed nested package manifest does not fall back to ancestor manifest" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "anc/nested");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "anc/nested/adapter_config.json", .data = "{}" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "anc/nested/adapter_model.safetensors", .data = "stub" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "anc/manifest.json", .data = "{\"format\":\"adapter-package\",\"version\":1,\"base\":{\"config_sha256\":\"e6d60019df2479b700341c2b0d953ff3dee36fecf6e41824a4a239489341c123\"},\"parts\":{\"lora\":{\"dir\":\"nested\"}}}" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "anc/nested/manifest.json", .data = "{\"format\":\"adapter-package\",\"version\":1}" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    var wbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const weights = try std.fmt.bufPrint(&wbuf, "{s}/anc/nested/adapter_model.safetensors", .{base});
+    try testing.expectEqual(@as(u64, 0), manifestFileHash(testing.io, testing.allocator, weights));
+    const stamp = try manifestStampForWeights(testing.io, testing.allocator, weights);
+    try testing.expect(!stamp.present);
 }

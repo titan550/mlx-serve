@@ -85,16 +85,6 @@ fn adapterIdentity(path: []const u8, scale: ?f32, manifest_hash: u64) !u64 {
     return h.final() | 1;
 }
 
-/// The prefix-cache namespace for an adapter id under the effective policies. Called once at admission so the
-/// epoch is captured for the request's whole life: a shared-written identity's later eviction/fold moves the
-/// base epoch, and an in-flight request must still write under the epoch it started with.
-pub fn namespaceFor(id: u64, shared: bool, reuse: bool, base_epoch: ?u64) u64 {
-    const base = base_epoch orelse lora.adapterCacheEpoch(0);
-    if (id == 0 or id == lora.FORCE_BASE_ID or reuse or shared) return base;
-    if (lora.runtimeCacheImpact(id) == .none) return base;
-    return withFoldEpoch(lora.mixAdapterEpoch(id, lora.adapterCacheEpoch(id)), id);
-}
-
 /// The adapter's cache identity — path, CLI scale, config digest and weights mtime — for the launch
 /// adapter (`--lora`), the module whose alias hash is `adapter_id` (`--lora-module`) or a runtime
 /// adapter id; 0 when none applies.
@@ -169,9 +159,11 @@ pub const Slot = struct {
     adapter_shared_kv: bool = false,
     /// Captured at init: the effective reuse-stale policy, so its namespace is the base epoch.
     adapter_reuse_stale: bool = false,
-    /// Captured at init: the epoch namespace this request reads and writes. An epoch bump from another adapter's
-    /// eviction/fold never moves an in-flight request's namespace.
-    cache_namespace: u64 = 0,
+    /// True when this request uses the base namespace (base, shared, reuse-stale, KV-neutral): its namespace follows
+    /// the current base epoch so a later bump invalidates in-flight base/shared slots too.
+    adapter_base_namespace: bool = false,
+    /// Pre-fold adapter identity for an adapter slot; the fold epoch is applied dynamically in `adapterNamespace`.
+    adapter_ident: u64 = 0,
     /// What the request changes about the model's state (`ModuleBinding.variant`; a directional ablation's key): a
     /// module-owned cache keys its entries by it, the KV prefix cache is neither read nor written.
     cache_variant: u64 = 0,
@@ -418,7 +410,10 @@ pub const Slot = struct {
         // applies its launch `--lora` to every forward.
         const per_request = if (config.plugin) |b| b.parsed.caps.lora_per_request else false;
 
-        const shared_kv = if (params.cache_shared) |v| v else env.on(.MLX_SERVE_ADAPTER_SHARED_KV);
+        const shared_requested = if (params.cache_shared) |v| v else env.on(.MLX_SERVE_ADAPTER_SHARED_KV);
+        // Hybrid recurrent state compounds across steps: shared mode is ignored there (the dedicated bucket is proposed).
+        const shared_kv = shared_requested and ssm_entries == null;
+        if (shared_requested and ssm_entries != null and params.cache_shared != null) log.info("[kv] shared namespace ignored on this hybrid model\n", .{});
         const request_reuse_stale = params.kv_reuse_stale_request;
         const request_reuse_true = request_reuse_stale orelse false;
         const model_reuse_stale = if (request_reuse_stale == null) (params.model.config != null and (params.model.config.?.kv_reuse_stale_override orelse false)) else false;
@@ -474,7 +469,8 @@ pub const Slot = struct {
         if (reuse_stale_active and real_adapter) {
             log.info("[kv] reuse-stale: adapter {d} reuses cached K/V written under another identity (opt-in, lossy)\n", .{params.adapter_id});
         }
-        const namespace = namespaceFor(params.adapter_id, shared_kv, reuse_stale_active, params.adapter_base_epoch);
+        const base_namespace = params.adapter_id == 0 or params.adapter_id == lora.FORCE_BASE_ID or reuse_stale_active or shared_kv or kv_neutral;
+        const adapter_ident = if (base_namespace) 0 else lora.mixAdapterEpoch(params.adapter_id, lora.adapterCacheEpoch(params.adapter_id));
         slot.* = .{
             .allocator = allocator,
             .io = io,
@@ -562,7 +558,8 @@ pub const Slot = struct {
             .skip_prefix_cache = params.prompt_logprobs,
             .adapter_shared_kv = shared_kv,
             .adapter_reuse_stale = reuse_stale_active,
-            .cache_namespace = namespace,
+            .adapter_base_namespace = base_namespace,
+            .adapter_ident = adapter_ident,
             .cache_variant = cache_variant,
             .priority = params.priority,
         };
@@ -925,10 +922,11 @@ pub const Slot = struct {
         return id != 0 and id != lora.FORCE_BASE_ID and self.ctx.ablation == null and !self.ctx.glp;
     }
 
-    /// The prefix-cache namespace captured at admission: the adapter's mixed epoch, or the base epoch when the
-    /// request shares, borrows reuse-stale, is KV-neutral or names no adapter. Later epoch bumps never move it.
+    /// The prefix-cache namespace: adapter slots apply the current fold epoch to the identity captured at
+    /// admission; base-namespace slots (base, shared, reuse-stale, KV-neutral) follow the current base epoch.
     pub fn adapterNamespace(self: *const Slot) u64 {
-        return self.cache_namespace;
+        if (self.adapter_base_namespace) return lora.adapterCacheEpoch(0);
+        return withFoldEpoch(self.adapter_ident, self.ctx.adapter_id);
     }
 
     /// Connection thread: signal cancellation. The inference thread will
@@ -1334,7 +1332,7 @@ test "slot: a request adapter keeps MTP armed" {
     try testing.expect(slot.enable_mtp);
 }
 
-test "slot: request cache policy beats env and model defaults, and the namespace epoch is frozen at admission" {
+test "slot: request cache policy beats env and model defaults, and base-namespace slots follow a later base bump" {
     const testing = std.testing;
     var cache = prefix_cache_mod.HotPrefixCache.init(testing.allocator, 1);
     defer cache.deinit();
@@ -1364,8 +1362,8 @@ test "slot: request cache policy beats env and model defaults, and the namespace
     try testing.expectEqual(@as(u64, 0), shared.cache_variant);
     lora.evictAdapterEpoch(7);
     try testing.expectEqual(base_first + 1, lora.adapterCacheEpoch(0));
-    // The in-flight slot still writes under the epoch it admitted with.
-    try testing.expectEqual(base_first, shared.adapterNamespace());
+    // A base-namespace slot resolves the current base epoch, so a bump invalidates it too.
+    try testing.expectEqual(base_first + 1, shared.adapterNamespace());
     cfg.kv_reuse_stale_override = true;
     params.cache_shared = false;
     params.kv_reuse_stale_request = false;
@@ -1412,7 +1410,7 @@ test "slot: no prefix cache means no shared/reuse mark" {
 }
 
 
-test "slot: captured base epoch survives a later base bump" {
+test "slot: base-namespace slots follow a later base bump" {
     const testing = std.testing;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1436,11 +1434,11 @@ test "slot: captured base epoch survives a later base bump" {
     lm.config = &cfg;
     lm.path = "";
     const captured = lora.adapterCacheEpoch(0);
-    const params: SubmitParams = .{ .model = &lm, .prompt_ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 1, .adapter_id = id, .cache_shared = true, .adapter_base_epoch = captured };
+    const params: SubmitParams = .{ .model = &lm, .prompt_ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 1, .adapter_id = id, .cache_shared = true };
     const slot = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
     defer slot.deinit();
     lora.bumpSharedAdapterEpoch();
-    try testing.expectEqual(captured, slot.adapterNamespace());
+    try testing.expectEqual(captured + 1, slot.adapterNamespace());
     lora.evictAdapterEpoch(id);
 }
 test "slot: shared+ablation request does not mark the base namespace" {

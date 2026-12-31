@@ -15,6 +15,7 @@
 //! `HotPrefixCache.shouldUse(config)` returns false for those archs.
 
 const std = @import("std");
+const lora_stack = @import("../../../sdk/weights/lora.zig");
 const Qwen4Trunk = @import("../../../plugins/qwen4_exp/trunk.zig").Trunk;
 const qsaTestAppendPool = @import("../../../plugins/qwen4_exp/qsa/history.zig").qsaTestAppendPool;
 const env = @import("../../../env.zig");
@@ -2220,7 +2221,7 @@ pub const HotPrefixCache = struct {
     /// engine owns its KV sends (`peer_kv`). A hybrid's length is its checkpoint's, the state that restores there,
     /// sent with up to `keep - 1` checkpoints before it.
     pub fn kvExportMatch(self: *const HotPrefixCache, prompt_ids: []const u32, has_tools: bool, quant_config: kv_quant.KVQuantConfig, hybrid: bool, keep: usize) ?KvExportMatch {
-        const m = self.findBestRestorableMatch(prompt_ids, has_tools, &.{}, quant_config, 0, hybrid, null) orelse return null;
+        const m = self.findBestRestorableMatch(prompt_ids, has_tools, &.{}, quant_config, lora_stack.adapterCacheEpoch(0), hybrid, null) orelse return null;
         const e = &self.entries.items[m.idx];
         var n = m.shared;
         var cps: []const SSMCheckpoint = &.{};

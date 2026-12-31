@@ -20,10 +20,6 @@ fn inAllow(k: []const u8) bool {
     return false;
 }
 
-fn isContainer(k: []const u8) bool {
-    return std.mem.eql(u8, k, "rope_scaling") or std.mem.eql(u8, k, "quantization_config") or std.mem.eql(u8, k, "quantization");
-}
-
 fn toF64(v: std.json.Value) ?f64 {
     return switch (v) {
         .integer => |i| @floatFromInt(i),
@@ -96,10 +92,6 @@ fn cloneValue(a: std.mem.Allocator, v: std.json.Value) !std.json.Value {
 fn mergeObjects(a: std.mem.Allocator, dst: *std.json.ObjectMap, src: std.json.ObjectMap) !void {
     var it = src.iterator();
     while (it.next()) |kv| {
-        if (kv.value_ptr.* == .null) {
-            _ = dst.swapRemove(kv.key_ptr.*);
-            continue;
-        }
         if (dst.getPtr(kv.key_ptr.*)) |p| {
             if (p.* == .object and kv.value_ptr.* == .object) {
                 var child = p.object;
@@ -113,7 +105,7 @@ fn mergeObjects(a: std.mem.Allocator, dst: *std.json.ObjectMap, src: std.json.Ob
 }
 
 /// The loader's merge site (`sdk/config/merge.zig`) deep-merges nested objects, so the digest mirrors it:
-/// a nested override keeps the raw siblings it passes through. A `null` value deletes the key.
+/// a nested override keeps the raw siblings it passes through. A `null` value is stored like any other value.
 /// Parse like the loader does: bare `Infinity`/`NaN` are quoted first (`json_text`), duplicates rejected.
 fn parseDoc(a: std.mem.Allocator, bytes: []const u8) !std.json.Value {
     const clean = json_text.quoteNonFiniteIfNeeded(a, bytes) catch return error.BadConfig;
@@ -271,20 +263,20 @@ pub fn reducedOverrides(a: std.mem.Allocator, raw_bytes: []const u8, per_model: 
             const rv = raw_obj.get(k);
             const ev = eff.get(k);
             if (rv == null and ev == null) continue;
-            var rf: std.json.ObjectMap = .empty;
-            var ef: std.json.ObjectMap = .empty;
-            if (rv) |x| {
-                if (x == .object) rf = try filterAllow(a, x.object, false);
-            }
-            if (ev) |x| {
-                if (x == .object) ef = try filterAllow(a, x.object, false);
-            }
-            if (rv == null) {
-                try reduced.put(a, k, .{ .object = ef });
-            } else if (ev == null) {
+            var r_cmp: ?std.json.Value = if (rv) |x| if (x == .object) .{ .object = try filterAllow(a, x.object, false) } else x else null;
+            var e_cmp: ?std.json.Value = if (ev) |x| if (x == .object) .{ .object = try filterAllow(a, x.object, false) } else x else null;
+            if (r_cmp) |x| if (x == .object and x.object.count() == 0) {
+                r_cmp = null;
+            };
+            if (e_cmp) |x| if (x == .object and x.object.count() == 0) {
+                e_cmp = null;
+            };
+            if (r_cmp == null) {
+                if (e_cmp) |x| try reduced.put(a, k, x);
+            } else if (e_cmp == null) {
                 try reduced.put(a, k, .null);
-            } else if (!deepEqual(.{ .object = rf }, .{ .object = ef })) {
-                try reduced.put(a, k, .{ .object = ef });
+            } else if (!deepEqual(r_cmp.?, e_cmp.?)) {
+                try reduced.put(a, k, e_cmp.?);
             }
             continue;
         }
@@ -372,7 +364,7 @@ test "canonical numbers follow ECMAScript thresholds and -0" {
     try testing.expectEqualStrings("9007199254740992", try canonicalString(a, .{ .float = 9007199254740993.0 }));
 }
 
-test "reduced map: text_config filtered, containers full, null deletion" {
+test "reduced map: text_config filtered, containers full, null stored like the loader" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -389,9 +381,9 @@ test "reduced map: text_config filtered, containers full, null deletion" {
     try testing.expect(std.mem.indexOf(u8, canon, "junk") == null);
     const raw_again = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
     try testing.expectEqual(@as(i64, 2048), raw_again.value.object.get("text_config").?.object.get("hidden_size").?.integer);
-    // A null override deletes the key; a nested null deletes only that key.
+    // A null override is stored like the loader's merge (no deletion); a nested null stores null at that key.
     const rn = try reducedOverrides(a, raw, "{\"model_type\":null,\"text_config\":{\"quantization_config\":{\"bits\":null}}}", null);
     try testing.expect(rn.object.get("model_type") != null and rn.object.get("model_type").? == .null);
     const tc = rn.object.get("text_config").?.object;
-    try testing.expect(tc.get("quantization_config").?.object.get("bits") == null);
+    try testing.expect(tc.get("quantization_config").?.object.get("bits") != null and tc.get("quantization_config").?.object.get("bits").? == .null);
 }

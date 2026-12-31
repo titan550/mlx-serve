@@ -8,6 +8,7 @@ const abi = @import("../../../abi/plugin.zig");
 const quant_abi = @import("../../../abi/quant.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../../sdk/util/log.zig");
+const err_name = @import("../../../sdk/util/err_name.zig");
 const capture_util = @import("../../../sdk/util/capture.zig");
 const model = @import("../../../sdk/config/model.zig");
 const served = @import("served.zig");
@@ -1797,10 +1798,7 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
             if (v.code == .too_large) return error.PromptPastServedContext;
             // An adapter failure the plugin named crosses as itself, so the host answers its 400/503. Only the
             // adapter names cross: any other plugin string stays PluginForwardFailed.
-            const name = v.why.slice();
-            const transient = std.mem.eql(u8, name, "InsufficientMemory") or std.mem.eql(u8, name, "OutOfMemory");
-            if (@import("../../../sdk/util/err_name.zig").isAdapterError(name) or transient) return @import("../../../sdk/util/err_name.zig").toError(name);
-            return error.PluginForwardFailed;
+            return namedForwardError(v.why.slice());
         }
     }
     return settleRow(xfm, b, ctx, &row, &out);
@@ -2496,6 +2494,13 @@ pub fn auxFree(xfm: *const Transformer, snap: abi.Handle) void {
     b.hooks.free(b.model, snap);
 }
 
+/// A plugin forward failure that names an adapter or transient error crosses as itself; other names stay generic.
+fn namedForwardError(name: []const u8) anyerror {
+    const transient = std.mem.eql(u8, name, "InsufficientMemory") or std.mem.eql(u8, name, "OutOfMemory");
+    if (err_name.isAdapterError(name) or transient) return err_name.toError(name);
+    return error.PluginForwardFailed;
+}
+
 /// `forwardBatchedDecode` / `forwardMoeBatchedDecode` for a served model: one row per slot at its own position, each
 /// slot's logits `[1, 1, vocab]` and, when `hidden_rows` is asked, its final-normed hidden `[1, 1, hidden]` (caller
 /// owns the slices and every array). The tick advances the slots' positions.
@@ -2567,7 +2572,7 @@ pub fn forwardBatched(xfm: *Transformer, b: *Bound, next_tokens: []const u32, ct
             if (std.mem.eql(u8, v.why.slice(), "AdapterMixed")) return error.AdapterMixed;
             return error.PluginForwardUnsupported;
         }
-        return error.PluginForwardFailed;
+        return namedForwardError(v.why.slice());
     }
     // Module-owned state: no cache is appended to, so each slot's step moves here, as `forward`'s does.
     if (xfm.config.plugin.?.parsed.caps.owns_decode_state) for (ctxs) |c| {
@@ -2639,7 +2644,7 @@ pub fn forwardBatchedVerify(xfm: *Transformer, b: *Bound, token_arr: Array, ctxs
     if (!v.isOk()) {
         freeOut(&out, &.{});
         log.err("[plugin] {s}: batched verify failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
-        return error.PluginForwardFailed;
+        return namedForwardError(v.why.slice());
     }
     if (mg) |m| try m.finish(xfm, ctxs, true);
     settleTick(xfm, ctxs, f.defer_host, out.owed) catch |e| {

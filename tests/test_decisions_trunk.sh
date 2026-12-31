@@ -21,7 +21,7 @@ def post(body):
 body = {"state": "The order arrived with a broken handle.",
         "questions": {"refund": {"type": "choice", "instructions": "Refund the order?",
                                   "criteria": {"yes": "refund it", "no": "keep it"}}}}
-# The trunk capability must be named, never assumed: a plain text model answers typed decisions too.
+# The trunk capability must be named, never assumed: a model without a decision trunk refuses typed decisions.
 if not model:
     print("SKIP DECISION_TRUNK_MODEL is not set: name the decision-trunk model")
     sys.exit(0)

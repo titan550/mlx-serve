@@ -413,6 +413,17 @@ fn partDir(a: std.mem.Allocator, io: std.Io, pkg_dir_real: []const u8, dir_raw: 
     return a.dupe(u8, real) catch error.OutOfMemory;
 }
 
+fn rejectStrayManifest(io: std.Io, root_real: []const u8, dir_real: []const u8) Error!void {
+    if (std.mem.eql(u8, root_real, dir_real)) return;
+    var cur = dir_real;
+    while (!std.mem.eql(u8, cur, root_real)) {
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = std.fmt.bufPrint(&buf, "{s}{c}manifest.json", .{ cur, std.fs.path.sep }) catch return error.BadAdapterManifest;
+        if (std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false })) |_| return error.BadAdapterManifest else |_| {}
+        cur = std.fs.path.dirname(cur) orelse return error.BadAdapterManifest;
+    }
+}
+
 fn requireFile(a: std.mem.Allocator, io: std.Io, root_real: []const u8, dir_real: []const u8, name: []const u8) Error!void {
     const path = try joinPath(a, &.{ dir_real, name });
     defer a.free(path);
@@ -427,6 +438,7 @@ fn requireFile(a: std.mem.Allocator, io: std.Io, root_real: []const u8, dir_real
 const LoraFiles = struct { form: LoraForm, weights_name: []u8 };
 
 fn validateLoraFiles(a: std.mem.Allocator, io: std.Io, root_real: []const u8, dir_real: []const u8) Error!LoraFiles {
+    try rejectStrayManifest(io, root_real, dir_real);
     var dir = std.Io.Dir.openDirAbsolute(io, dir_real, .{ .iterate = true }) catch return error.BadAdapterManifest;
     defer dir.close(io);
     var has_config = false;
@@ -436,6 +448,7 @@ fn validateLoraFiles(a: std.mem.Allocator, io: std.Io, root_real: []const u8, di
     var non_reserved: usize = 0;
     var it = dir.iterate();
     while (it.next(io) catch return error.BadAdapterManifest) |entry| {
+        if (std.mem.eql(u8, entry.name, "manifest.json") and !std.mem.eql(u8, dir_real, root_real)) return error.BadAdapterManifest;
         if (entry.kind == .directory) continue;
         if (std.mem.eql(u8, entry.name, "adapter_config.json")) {
             has_config = true;
@@ -446,7 +459,10 @@ fn validateLoraFiles(a: std.mem.Allocator, io: std.Io, root_real: []const u8, di
         } else if (std.mem.endsWith(u8, entry.name, ".safetensors")) {
             if (std.mem.eql(u8, entry.name, "direction.safetensors") or std.mem.eql(u8, entry.name, "joint_head.safetensors")) continue;
             non_reserved += 1;
-            if (single_name) |s| a.free(s);
+            if (single_name) |s| {
+                a.free(s);
+                single_name = null;
+            }
             single_name = a.dupe(u8, entry.name) catch return error.OutOfMemory;
         }
     }
@@ -535,7 +551,7 @@ fn parseHeadConfig(a: std.mem.Allocator, io: std.Io, root_real: []const u8, head
         // The parameter-free head's own temperature must be valid at parse (design doc §Adapter surface).
         if (root.get("prior_scale")) |pv| {
             if (pv.kind != .number) return error.BadAdapterManifest;
-            const ps = std.fmt.parseFloat(f32, pv.number) catch return error.BadAdapterManifest;
+            const ps = try parseF32Token(pv.number);
             if (!(ps > 0 and ps <= 100)) return error.BadAdapterManifest;
         }
         return format;
@@ -556,6 +572,7 @@ fn parseHeadConfig(a: std.mem.Allocator, io: std.Io, root_real: []const u8, head
     if (try parseIntToken(layers_v.number) == 0) return error.BadAdapterManifest;
     if (root.get("routing_layers")) |rlv| {
         if (rlv.kind != .number) return error.BadAdapterManifest;
+        if (try parseIntToken(rlv.number) == 0) return error.BadAdapterManifest;
     }
     return format;
 }
@@ -642,6 +659,7 @@ fn parseAblationPart(a: std.mem.Allocator, io: std.Io, pkg_real: []const u8, v: 
     if (v.get("dir")) |dv| dir_raw = try stringField(dv);
     const dir = try partDir(a, io, pkg_real, dir_raw);
     errdefer a.free(dir);
+    try rejectStrayManifest(io, pkg_real, dir);
     var max_strength: f32 = max_strength_default;
     if (v.get("max_strength")) |mv| {
         const ms = try numberField(mv);
@@ -667,6 +685,7 @@ fn parseHeadPart(a: std.mem.Allocator, io: std.Io, pkg_real: []const u8, v: *con
     if (v.get("dir")) |dv| dir_raw = try stringField(dv);
     const dir = try partDir(a, io, pkg_real, dir_raw);
     errdefer a.free(dir);
+    try rejectStrayManifest(io, pkg_real, dir);
     var prompt: Prompt = .joint_schema;
     if (v.get("prompt")) |pv| {
         const s = try stringField(pv);
@@ -756,52 +775,22 @@ pub fn parse(a: std.mem.Allocator, io: std.Io, pkg_dir_real: []const u8, bytes: 
     for (parts.members) |*m| {
         if (m.value.kind != .object or m.value.members.len == 0) return error.BadAdapterManifest;
         if (std.mem.eql(u8, m.key, "lora")) {
-            if (lora_v != null) return error.BadAdapterManifest;
             try checkLoraSchema(&m.value);
             lora_v = &m.value;
         } else if (std.mem.eql(u8, m.key, "ablation")) {
-            if (ablation_v != null) return error.BadAdapterManifest;
             try checkAblationSchema(&m.value);
             ablation_v = &m.value;
         } else if (std.mem.eql(u8, m.key, "decision_head")) {
-            if (head_v != null) return error.BadAdapterManifest;
             try checkHeadSchema(&m.value);
             head_v = &m.value;
         } else return error.BadAdapterManifest;
     }
+    if (ablation_v != null and head_v != null) return error.BadAdapterManifest;
     // Pass 2: dir containment, file sets and head config, in a fixed part order.
     if (lora_v) |v| pkg.lora = try parseLoraPart(a, io, pkg_dir_real, v);
     if (ablation_v) |v| pkg.ablation = try parseAblationPart(a, io, pkg_dir_real, v);
     if (head_v) |v| pkg.decision_head = try parseHeadPart(a, io, pkg_dir_real, v);
-    if (pkg.ablation != null and pkg.decision_head != null) return error.BadAdapterManifest;
     return pkg;
-}
-
-/// Shared token-preserving pre-validation for every manifest shape: valid UTF-8, object root,
-/// duplicate keys rejected, depth capped at 32, and the `metadata` raw-span cap.
-pub fn precheckManifest(a: std.mem.Allocator, bytes: []const u8) Error!void {
-    if (bytes.len > max_file_bytes) return error.BadAdapterManifest;
-    var tree = std.heap.ArenaAllocator.init(a);
-    defer tree.deinit();
-    const root = parseRoot(tree.allocator(), bytes) catch |e| switch (e) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.BadAdapterManifest => return error.BadAdapterManifest,
-    };
-    if (root.kind != .object) return error.BadAdapterManifest;
-    if (root.get("metadata")) |mv| {
-        if (mv.kind != .object) return error.BadAdapterManifest;
-        if (mv.span_end - mv.span_start > max_metadata_bytes) return error.BadAdapterManifest;
-    }
-}
-
-/// True when the manifest's top-level `format` is the package discriminator.
-pub fn isPackage(a: std.mem.Allocator, bytes: []const u8) bool {
-    var tree = std.heap.ArenaAllocator.init(a);
-    defer tree.deinit();
-    const root = parseRoot(tree.allocator(), bytes) catch return false;
-    if (root.kind != .object) return false;
-    const f = root.get("format") orelse return false;
-    return f.kind == .string and (std.mem.eql(u8, f.string, package_format) or std.mem.eql(u8, f.string, package_format_alias));
 }
 
 // ── tests ─────────────────────────────────────────────────────────────────────────────────────────
@@ -1005,9 +994,9 @@ test "package manifest lora scale must be positive" {
     var f = try fixture(good_manifest);
     defer f.deinit();
     const sha = "\"base\":{\"config_sha256\":\"e6d60019df2479b700341c2b0d953ff3dee36fecf6e41824a4a239489341c123\"}";
-    try testing.expectError(error.BadAdapterManifest, parseIn(&f, "{\"format\":\"adapter-package\",\"version\":1," ++ sha ++ ",\"parts\":{\"lora\":{\"dir\":\"lora\",\"defaults\":{\"scale\":0}}}"));
-    try testing.expectError(error.BadAdapterManifest, parseIn(&f, "{\"format\":\"adapter-package\",\"version\":1," ++ sha ++ ",\"parts\":{\"lora\":{\"dir\":\"lora\",\"defaults\":{\"scale\":-1}}}"));
-    var ok = try parseIn(&f, "{\"format\":\"adapter-package\",\"version\":1," ++ sha ++ ",\"parts\":{\"lora\":{\"dir\":\"lora\",\"defaults\":{\"scale\":0.5}}}");
+    try testing.expectError(error.BadAdapterManifest, parseIn(&f, "{\"format\":\"adapter-package\",\"version\":1," ++ sha ++ ",\"parts\":{\"lora\":{\"dir\":\"lora\",\"defaults\":{\"scale\":0}}}}"));
+    try testing.expectError(error.BadAdapterManifest, parseIn(&f, "{\"format\":\"adapter-package\",\"version\":1," ++ sha ++ ",\"parts\":{\"lora\":{\"dir\":\"lora\",\"defaults\":{\"scale\":-1}}}}"));
+    var ok = try parseIn(&f, "{\"format\":\"adapter-package\",\"version\":1," ++ sha ++ ",\"parts\":{\"lora\":{\"dir\":\"lora\",\"defaults\":{\"scale\":0.5}}}}");
     defer ok.deinit(testing.allocator);
     try testing.expectApproxEqAbs(@as(f32, 0.5), ok.lora.?.scale.?, 1e-6);
 }
@@ -1035,8 +1024,28 @@ test "manifestContained refuses an escaping manifest symlink before parse" {
     try testing.expectError(error.BadAdapterManifest, manifestContained(testing.io, pkg_dir));
 }
 
-test "package manifest: mlx-serve-adapter is accepted as a transition alias" {
-    try testing.expect(isPackage(testing.allocator, "{\"format\":\"adapter-package\",\"version\":1}"));
-    try testing.expect(isPackage(testing.allocator, "{\"format\":\"mlx-serve-adapter\",\"version\":1}"));
-    try testing.expect(!isPackage(testing.allocator, "{\"format\":\"mlx-serve-lora\",\"version\":1}"));
+test "package manifest rejects stray manifests in nested and intermediate part dirs" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "pkg/a/b");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "pkg/a/b/adapter_config.json", .data = "{}" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "pkg/a/b/adapter_model.safetensors", .data = "x" });
+    const manifest = "{\"format\":\"adapter-package\",\"version\":1,\"base\":{\"config_sha256\":\"e6d60019df2479b700341c2b0d953ff3dee36fecf6e41824a4a239489341c123\"},\"parts\":{\"lora\":{\"dir\":\"a/b\"}}}";
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "pkg/manifest.json", .data = manifest });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    var pkg_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const pkg_dir = try std.fmt.bufPrint(&pkg_buf, "{s}/pkg", .{base});
+    var ok = try parse(testing.allocator, testing.io, pkg_dir, manifest);
+    ok.deinit(testing.allocator);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "pkg/a/manifest.json", .data = "{}" });
+    try testing.expectError(error.BadAdapterManifest, parse(testing.allocator, testing.io, pkg_dir, manifest));
+    try tmp.dir.deleteFile(testing.io, "pkg/a/manifest.json");
+    try tmp.dir.symLink(testing.io, "../missing.json", "pkg/a/manifest.json", .{});
+    try testing.expectError(error.BadAdapterManifest, parse(testing.allocator, testing.io, pkg_dir, manifest));
+    try tmp.dir.deleteFile(testing.io, "pkg/a/manifest.json");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "pkg/a/b/manifest.json", .data = "{}" });
+    try testing.expectError(error.BadAdapterManifest, parse(testing.allocator, testing.io, pkg_dir, manifest));
 }
+
+

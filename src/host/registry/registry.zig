@@ -96,7 +96,7 @@ pub const HeadResident = struct {
     /// The head directory's hash: a model can keep a model-level head and an adapter head warm at once,
     /// so residency and the peak bill must name the selected head, not just the model.
     dir_hash: [HEAD_CACHE_SLOTS]std.atomic.Value(u64) = @splat(.init(0)),
-    /// The head files' (mtime, size) stamp: an in-place config edit must invalidate the warm bill.
+    /// The head files' content hash (cached by stat): an in-place edit must invalidate the warm bill.
     stamp_key: [HEAD_CACHE_SLOTS]std.atomic.Value(u64) = @splat(.init(0)),
     cleanup: ?*const fn (*const LoadedModel) callconv(.c) void = null,
 };
@@ -1284,8 +1284,6 @@ pub const ModelRegistry = struct {
     /// satisfied and must roll back). Caller holds `mutex`.
     pub fn unmarkEvictingLocked(self: *ModelRegistry, entry: *LoadedModel) void {
         std.debug.assert(entry.state == .evicting);
-        // A reload may reuse a freed entry's address: the generation keys decision-head caches against it.
-        entry.load_generation +%= 1;
         entry.state = .ready;
         self.stateChanged();
     }
@@ -1417,8 +1415,8 @@ pub const ModelRegistry = struct {
     fn headResidentBytes(v: *const LoadedModel) u64 {
         const hr = head_resident_shared.get();
         var total: u64 = 0;
-        for (hr.models, hr.bytes, hr.generations) |m, b, g| {
-            if (m.load(.acquire) == @intFromPtr(v) and g.load(.acquire) == v.load_generation) total +|= b.load(.acquire);
+        for (hr.models, hr.bytes) |m, b| {
+            if (m.load(.acquire) == @intFromPtr(v)) total +|= b.load(.acquire);
         }
         return total;
     }
